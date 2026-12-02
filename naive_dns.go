@@ -82,10 +82,40 @@ const (
 	maxDNSMessageSize = 65535 - 2
 )
 
-// fakeServerAddress is the address returned for the server name's A query. It is
-// never dialled: the TCP/UDP dialer callbacks map it back to the configured
-// server address and let that dialer resolve the name with the host's DNS policy.
-var fakeServerAddress = netip.AddrFrom4([4]byte{192, 0, 2, 1})
+// The fake server addresses are never dialled: the TCP/UDP dialer callbacks map
+// them back to the configured server address and let that dialer resolve the name
+// with the host's DNS policy. Which family is handed to Chromium depends on what
+// this host can reach. On an IPv6-only network an A record is dropped by Chromium's
+// address sorter before it ever reaches the dialer, and the reverse holds on an
+// IPv4-only network, so answering only A (or only AAAA) breaks one of the two.
+var (
+	fakeServerAddress4        = netip.AddrFrom4([4]byte{192, 0, 2, 1})
+	fakeServerAddress6        = netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 1})
+	fakeServerAddressLoopback = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	fakeServerAddresses       = []netip.Addr{fakeServerAddress4, fakeServerAddress6, fakeServerAddressLoopback}
+
+	// fakeServerAddress stays the IPv4 default: existing callers and tests use it,
+	// and dialDestination accepts every entry in fakeServerAddresses.
+	fakeServerAddress = fakeServerAddress4
+)
+
+// selectFakeServerAddress returns a fake address whose family this host can route
+// to. Chromium's AddressSorterPosix connects a kernel UDP socket to every resolved
+// address through the default socket factory, bypassing the custom dialers, and
+// drops the addresses whose connect fails. A connected UDP socket reports the peer
+// as its local address, so the connect is what makes the synthetic answer survive
+// the sorter. Trying both documentation prefixes and falling back to loopback
+// keeps the answer routable on IPv4-only, IPv6-only and offline hosts.
+func selectFakeServerAddress() netip.Addr {
+	for _, address := range []netip.Addr{fakeServerAddress4, fakeServerAddress6} {
+		conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(address, 443)))
+		if err == nil {
+			conn.Close()
+			return address
+		}
+	}
+	return fakeServerAddressLoopback
+}
 
 // dnsReplyFailures counts replies the packet bridge could not put on the wire.
 //
@@ -562,16 +592,18 @@ func wrapDNSResolverWithFakeServerAddress(resolver DNSResolverFunc, serverName s
 		}
 		response := new(mDNS.Msg)
 		response.SetReply(request)
-		if question.Qtype == mDNS.TypeA {
-			response.Answer = append(response.Answer, &mDNS.A{
-				Hdr: mDNS.RR_Header{
-					Name:   question.Name,
-					Rrtype: mDNS.TypeA,
-					Class:  mDNS.ClassINET,
-					Ttl:    300,
-				},
-				A: fakeServerAddress.AsSlice(),
-			})
+		fakeAddress := selectFakeServerAddress()
+		header := mDNS.RR_Header{
+			Name:   question.Name,
+			Rrtype: question.Qtype,
+			Class:  mDNS.ClassINET,
+			Ttl:    300,
+		}
+		switch {
+		case question.Qtype == mDNS.TypeA && fakeAddress.Is4():
+			response.Answer = append(response.Answer, &mDNS.A{Hdr: header, A: fakeAddress.AsSlice()})
+		case question.Qtype == mDNS.TypeAAAA && fakeAddress.Is6():
+			response.Answer = append(response.Answer, &mDNS.AAAA{Hdr: header, AAAA: fakeAddress.AsSlice()})
 		}
 		return response
 	}
