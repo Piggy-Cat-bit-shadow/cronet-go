@@ -286,6 +286,11 @@ jobs:
         if: steps.build-cache.outputs.cache-hit != 'true'
         run: |
           choco install ninja -y
+          # naiveproxy/src/get-clang.sh unpacks the gn bundle with `unzip`, which windows-2022 does
+          # not ship: the run that first needed a cold gn cache died at
+          # `./get-clang.sh: line 91: unzip: command not found` (exit 127) while a warm cache never
+          # reached that line. Install it here rather than editing the Chromium patch script.
+          choco install unzip -y
       - name: Install sccache
         if: steps.build-cache.outputs.cache-hit != 'true'
         shell: pwsh
