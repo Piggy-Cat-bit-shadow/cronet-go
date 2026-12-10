@@ -18,8 +18,12 @@ jobs:
   link:
     # The owner's Mac: `macos-15` is another small hosted pool and this dispatch-only check kept
     # waiting for a machine. It is dispatch-only, so unlike the build there is no fork-PR path to
-    # worry about. Note the Xcode difference - macos-15 carries an older Xcode than this machine,
-    # so a slice that links here exercises a newer toolchain than the hosted image did.
+    # worry about.
+    #
+    # This gate proves the slices link under the toolchain the CONSUMER builds with, and that is
+    # this machine's Xcode - not the older one `macos-15` carried. The step below asserts the
+    # version rather than inheriting it silently: an implicit toolchain means the gate proves a
+    # different thing after any Xcode install without anyone noticing.
     runs-on: [self-hosted, cronet-mac]
     timeout-minutes: 30
     steps:
@@ -29,6 +33,24 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.4'
+
+      - name: the toolchain this gate proves
+        run: |
+          set -euo pipefail
+          echo "xcodebuild: $(xcodebuild -version | head -1)"
+          echo "iphoneos sdk: $(xcrun --sdk iphoneos --show-sdk-version)"
+          major="$(xcodebuild -version | awk 'NR==1 { split($2, v, "."); print v[1] }')"
+          if [ -z "$major" ] || [ "$major" -lt 27 ]; then
+            echo "::error title=cgo link check::this gate is defined for Xcode 27 or newer (the toolchain JiejieBox ships with); found '${major:-unknown}'. Pass --sdk/--toolchain explicitly if an older Xcode is deliberate." >&2
+            exit 1
+          fi
+          {
+            echo "### Apple cgo link check"
+            echo ""
+            echo "- \`$(xcodebuild -version | head -1)\`"
+            echo "- iphoneos SDK \`$(xcrun --sdk iphoneos --show-sdk-version)\`"
+            echo "- runner \`${RUNNER_NAME}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Link all Apple slices
         run: |
