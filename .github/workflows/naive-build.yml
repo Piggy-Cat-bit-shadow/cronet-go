@@ -193,7 +193,16 @@ jobs:
 
   darwin:
     needs: plan
-    runs-on: macos-26
+    # The owner's Mac, not the hosted image: `macos-26` was not being assigned (the two darwin
+    # legs sat queued while every other target finished), and these are the only targets that need
+    # a Mac. Both matrix legs share this one self-hosted slot and therefore run one after the
+    # other - the machine is 8 GB and two concurrent Chromium builds would swap.
+    #
+    # The security boundary is NOT in this file: a fork pull request can rewrite a workflow, so any
+    # `if:`/label guard here is bypassable. What holds is the repository's fork-PR approval policy
+    # ("Require approval for all external contributors") plus the fact that the only collaborator
+    # is the owner - so nothing from a fork runs until a human with write access approves it.
+    runs-on: [self-hosted, cronet-mac]
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.darwin) }}
