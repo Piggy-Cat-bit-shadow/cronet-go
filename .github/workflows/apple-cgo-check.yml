@@ -12,6 +12,9 @@ permissions:
   contents: read
 
 env:
+  # The fork's modules are not on every mirror; goproxy.io answered 502 for the new go
+  # line, so ask the public proxy first and fall back to a direct VCS fetch.
+  GOPROXY: https://proxy.golang.org,direct
   CRONET_LIB_VERSION: v0.0.0-20261210182501-3c63a22296c1
 
 jobs:
