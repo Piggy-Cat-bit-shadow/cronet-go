@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 env:
-  CRONET_LIB_VERSION: v0.0.0-20261116145241-b9f445ddb1f4
+  CRONET_LIB_VERSION: v0.0.0-20261210182501-3c63a22296c1
 
 jobs:
   link:
