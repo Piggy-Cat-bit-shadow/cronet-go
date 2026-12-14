@@ -28,6 +28,59 @@ Android/arm64、macOS/arm64、iOS/arm64；其他架构的模块存在不代表�
 历史 native 分支保存在 naiveproxy 仓库的 `archive/2026-11-05/*` 标签中，
 活动分支为 `cronet-go-dev-v154-patch5`。临时 CI 仓库不改变本仓库的自定义 fork 身份。
 
+## 发布代次与消费身份
+
+"pin 了 cronet-go" 要回答四个不同的问题，四层各自取证，不能互相替代。以 JiejieBox `v0.1.61` 实际使用的
+代次为例（2026-12-14 本仓核对）：
+
+| 层 | 回答的问题 | 本代次的事实 |
+| --- | --- | --- |
+| 1 源码 | 原生库从哪份 `naiveproxy` 源码编出来 | `naiveproxy` gitlink `0ca66a00765564593eb4d2e6d061fe950ac7cce2` |
+| 2 原生构建 | 哪次构建产出了这些字节 | `go` 分支 `0a08bed`（"Build from `4d7e0c54`"） |
+| 3 `go` 发布 | 哪些模块版本指向这些字节 | `go` 分支 `9560131`（"Generate all package for v0.0.1-143.0.7499.109-2.0.20261202054147-0a08bed931b8"） |
+| 4 内核消费 | JiejieBox 实际 pin 了哪一代 | JiejieBox 的 `github.com/sagernet/cronet-go*` 共 31 条 `replace` 指向本仓，`release/source-lock.json` 记 `956013155a1e` |
+
+`main` 上的源码会继续前进：本表核对的同一天，`main` 已在 `a771c231` 之后又有两个 CI 提交，`naiveproxy` gitlink 也
+更新为 `8040f652…`。那是**未消费的候选线**，不代表 `go` 已发布；换到它必须重跑受控构建并重生记录（见下一节）。
+
+### 一次生成，多次复用
+
+```
+main（源码 / CI 改动）
+  └─ 受控原生构建 ──► go 分支  "Build from <main sha>"        （例：0a08bed）
+                        └─ 生成模块树 ──► go 分支  "Generate all package for v<…>"  （例：9560131）
+                                            └─ 伪版本被 JiejieBox pin 住
+                                                └─ 内核 go.mod 的 31 条 replace 消费
+```
+
+上游 `go` 分支相对 `main` **独有两条提交**，就是"构建"和"生成"这两步（当前为 `05d39c3f`、`3c63a22`）。
+它们不是待合并的源码改动，而是发布动作的产物——**不要为了"把 `go` 合进 `main`"重写历史**。`main` 领先 `go`
+也是正常的：发布会以某个源码提交为基准，之后源码继续前进。
+
+## 何时必须重建
+
+**pin 变了不等于要重跑生成链。** 先做三步：
+
+1. `go list -mod=readonly -m github.com/sagernet/cronet-go/...` 能解析到目标伪版本；
+2. 目标平台的 `lib/*` 归档齐备（模块缓存里的 `libcronet.a` / `libcronet.dll`）；
+3. 归档的 `size + sha256` 与 JiejieBox 仓的 `release/cronet-provenance*.txt` 一致。
+
+三条都成立 → **直接复用**。只有「源码（第 1 层）需要变化」或「必交平台没有兼容制品」时才重评重建，并按
+JiejieBox 的 `RELEASE-WINDOWS.md` §1 受控流程（`cronet_native.policy = controlled`）执行。
+
+字节级账本与源码修订记录在 JiejieBox 仓：`release/cronet-provenance.txt`（Apple 五个归档）、
+`release/cronet-provenance-{linux,windows,android}.txt`（其余平台）、`release/cronet-source-revisions.txt`
+（gitlink 来源，仅描述、不进 gate）。
+
+## 验证入口（在 JiejieBox 仓）
+
+```bash
+bash scripts/ci/verify-cronet-provenance.sh                    # 比对解析图与 release/cronet-provenance.txt
+bash scripts/ci/verify-cronet-provenance.sh --record apple      # 仅在换代时重写记录
+bash scripts/ci/verify-cronet-ios-archive.sh                    # 取回并核对 Apple 归档
+```
+
+
 [![Reference](https://pkg.go.dev/badge/github.com/sagernet/cronet-go.svg)](https://pkg.go.dev/github.com/sagernet/cronet-go)
 
 Go bindings for [naiveproxy](https://github.com/klzgrad/naiveproxy).
