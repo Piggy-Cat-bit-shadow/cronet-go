@@ -164,7 +164,7 @@ jobs:
         run: go run ./cmd/build-naive --target=linux/${{ matrix.arch }} build
       - name: Show ccache stats
         if: steps.build-cache.outputs.cache-hit != 'true'
-        run: ccache -s
+        run: ccache -s || true
       - name: Package
         run: |
           go run ./cmd/build-naive --target=linux/${{ matrix.arch }} package --local
@@ -226,7 +226,7 @@ jobs:
     # is the owner - so nothing from a fork runs until a human with write access approves it.
     # 2026-12-17: the owner's self-hosted Mac became unreliable (upload stalled / queue stalled);
     # switch to GitHub-hosted macOS runner. Repo is public, so hosted macOS minutes are available.
-    runs-on: macos-15
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.darwin) }}
@@ -258,10 +258,12 @@ jobs:
           restore-keys: ccache-darwin-${{ matrix.name }}-
       - name: Install tools
         if: steps.build-cache.outputs.cache-hit != 'true'
-        run: brew install ninja ccache
+        run: |
+          command -v ninja >/dev/null 2>&1 || brew install ninja
+          command -v ccache >/dev/null 2>&1 || brew install ccache || echo 'ccache unavailable; build continues without it'
       - name: Reset ccache stats
         if: steps.build-cache.outputs.cache-hit != 'true'
-        run: ccache -z
+        run: ccache -z || true
       - name: Build
         if: steps.build-cache.outputs.cache-hit != 'true'
         run: go run ./cmd/build-naive --target=${{ matrix.target }} build
