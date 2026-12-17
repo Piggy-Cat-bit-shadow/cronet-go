@@ -141,3 +141,101 @@ func TestChangedLibraryTargets(t *testing.T) {
 		t.Errorf("changedLibraryTargets() = %q, want %q", got, want)
 	}
 }
+
+func TestParsePublishTargets(t *testing.T) {
+	targets, err := parsePublishTargets(" ios_arm64,darwin_arm64, ios_arm64 ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(targets, " "), "darwin_arm64 ios_arm64"; got != want {
+		t.Errorf("parsePublishTargets() = %q, want %q", got, want)
+	}
+	empty, err := parsePublishTargets(" ")
+	if err != nil || len(empty) != 0 {
+		t.Errorf("empty --targets must select the legacy publish-all path: %v, %v", empty, err)
+	}
+	if _, err := parsePublishTargets("linux/amd64"); err == nil {
+		t.Error("a target must be a lib directory name, not an os/arch pair")
+	}
+}
+
+func TestLibraryVersionsForPublishKeepsCarriedOverVersions(t *testing.T) {
+	all := []string{"android_amd64", "darwin_arm64", "ios_arm64", "linux_amd64", "windows_amd64"}
+	previous := map[string]string{
+		"android_amd64": "v0.0.0-old",
+		"darwin_arm64":  "v0.0.0-old",
+		"ios_arm64":     "v0.0.0-old",
+		"linux_amd64":   "v0.0.0-old",
+		"windows_amd64": "v0.0.0-old",
+	}
+	refreshed := []string{"android_amd64", "darwin_arm64", "ios_arm64", "windows_amd64"}
+	versions, err := libraryVersionsForPublish(all, refreshed, "v0.0.0-new", previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range refreshed {
+		if versions[target] != "v0.0.0-new" {
+			t.Errorf("refreshed lib/%s = %q, want the new version", target, versions[target])
+		}
+	}
+	if versions["linux_amd64"] != "v0.0.0-old" {
+		t.Errorf("carried-over lib/linux_amd64 = %q, want v0.0.0-old", versions["linux_amd64"])
+	}
+
+	delete(previous, "linux_amd64")
+	if _, err := libraryVersionsForPublish(all, refreshed, "v0.0.0-new", previous); err == nil {
+		t.Error("a carried-over target without a previous version must fail")
+	}
+	if _, err := libraryVersionsForPublish(all, []string{"not_a_target"}, "v0.0.0-new", previous); err == nil {
+		t.Error("an unknown refreshed target must fail")
+	}
+}
+
+func TestParseLibraryVersionsFromAllGoMod(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "go.mod")
+	writeTestFile(t, path, strings.Join([]string{
+		"module github.com/sagernet/cronet-go/all",
+		"",
+		"go 1.25.0",
+		"",
+		"require (",
+		"\tgithub.com/sagernet/cronet-go v0.0.1-new-root",
+		"\tgithub.com/sagernet/cronet-go/lib/android_amd64 v0.0.0-old",
+		"\tgithub.com/sagernet/cronet-go/lib/linux_amd64 v0.0.0-old // indirect",
+		"\tgithub.com/sagernet/cronet-go/all v0.0.0-not-a-lib",
+		")",
+	}, "\n"))
+	versions, err := parseLibraryVersionsFromAllGoMod(path, "github.com/sagernet/cronet-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(versions) != 2 || versions["android_amd64"] != "v0.0.0-old" || versions["linux_amd64"] != "v0.0.0-old" {
+		t.Errorf("unexpected versions: %v", versions)
+	}
+}
+
+func TestGenerateAllGoModUsesPerTargetVersions(t *testing.T) {
+	directory := t.TempDir()
+	targets := []string{"android_amd64", "darwin_arm64", "linux_amd64"}
+	versions := map[string]string{
+		"android_amd64": "v0.0.0-new",
+		"darwin_arm64":  "v0.0.0-new",
+		"linux_amd64":   "v0.0.0-old",
+	}
+	generateAllGoMod(directory, "github.com/sagernet/cronet-go", "v0.0.1-new-root", targets, versions)
+	content, err := os.ReadFile(filepath.Join(directory, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(content)
+	for _, want := range []string{
+		"github.com/sagernet/cronet-go v0.0.1-new-root",
+		"github.com/sagernet/cronet-go/lib/android_amd64 v0.0.0-new",
+		"github.com/sagernet/cronet-go/lib/darwin_arm64 v0.0.0-new",
+		"github.com/sagernet/cronet-go/lib/linux_amd64 v0.0.0-old",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("all/go.mod does not contain %q:\n%s", want, text)
+		}
+	}
+}

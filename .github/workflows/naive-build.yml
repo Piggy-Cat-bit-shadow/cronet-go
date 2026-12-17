@@ -8,14 +8,19 @@ on:
         type: string
         required: false
       profile:
-        description: 'main = the five targets JiejieBox ships (linux/amd64, windows/amd64, android/arm64, darwin/arm64, ios/arm64); full = every target'
+        description: 'main = the legacy five daily targets (linux/amd64, windows/amd64, android/arm64, darwin/arm64, ios/arm64); jiejiebox = the five targets JiejieBox actually links (android/arm64, android/amd64, windows/amd64, darwin/arm64, ios/arm64); full = every target'
         type: choice
-        options: [main, full]
+        options: [main, jiejiebox, full]
         default: main
       publish:
         description: 'Publish the built libraries to the consuming branch (manual runs publish only when this is on)'
         type: boolean
         default: false
+      reuse_run_id:
+        description: 'Optional: with profile=jiejiebox, reuse the android-arm64, android-amd64 and windows-amd64 artifacts of this earlier run (its naiveproxy gitlink and cmd_build.go/cmd.go must match) and build only darwin/arm64 and ios/arm64'
+        type: string
+        required: false
+        default: ''
   push:
     branches: [main, dev]
   pull_request:
@@ -25,6 +30,7 @@ on:
 # token is read-only for contents and the push fails with 403 - which is what happened on the first
 # four-target run: every build succeeded and the publish step could not write.
 permissions:
+  actions: read
   contents: write
 
 concurrency:
@@ -43,6 +49,7 @@ jobs:
     runs-on: ubuntu-22.04
     outputs:
       profile: ${{ steps.plan.outputs.profile }}
+      reuse: ${{ steps.plan.outputs.reuse }}
       linux: ${{ steps.plan.outputs.linux }}
       windows: ${{ steps.plan.outputs.windows }}
       android: ${{ steps.plan.outputs.android }}
@@ -54,11 +61,25 @@ jobs:
           profile="${{ inputs.profile }}"
           if [ -z "$profile" ]; then profile=main; fi
           echo "profile=$profile" >> "$GITHUB_OUTPUT"
+          reuse=false
+          if [ -n "${{ inputs.reuse_run_id }}" ]; then
+            reuse=true
+          fi
+          if [ "$reuse" = true ] && [ "$profile" != jiejiebox ]; then
+            echo "reuse_run_id is only supported with profile=jiejiebox" >&2
+            exit 1
+          fi
+          echo "reuse=$reuse" >> "$GITHUB_OUTPUT"
           if [ "$profile" = full ]; then
             echo 'linux={"arch":["amd64","arm64","386","arm","loong64","mipsle","mips64le","riscv64"]}' >> "$GITHUB_OUTPUT"
             echo 'windows={"arch":["amd64","arm64"]}' >> "$GITHUB_OUTPUT"
             echo 'android={"include":[{"arch":"arm64","cc":"aarch64-linux-android23-clang"},{"arch":"amd64","cc":"x86_64-linux-android23-clang"},{"arch":"arm","cc":"armv7a-linux-androideabi23-clang"},{"arch":"386","cc":"i686-linux-android23-clang"}]}' >> "$GITHUB_OUTPUT"
             echo 'darwin={"include":[{"target":"darwin/amd64","name":"darwin-amd64"},{"target":"darwin/arm64","name":"darwin-arm64"},{"target":"ios/arm64","name":"ios-arm64"},{"target":"ios/arm64/simulator","name":"ios-arm64-simulator"},{"target":"ios/amd64","name":"ios-amd64-simulator"},{"target":"tvos/arm64","name":"tvos-arm64"},{"target":"tvos/arm64/simulator","name":"tvos-arm64-simulator"},{"target":"tvos/amd64","name":"tvos-amd64-simulator"}]}' >> "$GITHUB_OUTPUT"
+          elif [ "$profile" = jiejiebox ]; then
+            echo 'linux={"arch":["amd64"]}' >> "$GITHUB_OUTPUT"
+            echo 'windows={"arch":["amd64"]}' >> "$GITHUB_OUTPUT"
+            echo 'android={"include":[{"arch":"arm64","cc":"aarch64-linux-android23-clang"},{"arch":"amd64","cc":"x86_64-linux-android23-clang"}]}' >> "$GITHUB_OUTPUT"
+            echo 'darwin={"include":[{"target":"darwin/arm64","name":"darwin-arm64"},{"target":"ios/arm64","name":"ios-arm64"}]}' >> "$GITHUB_OUTPUT"
           else
             echo 'linux={"arch":["amd64"]}' >> "$GITHUB_OUTPUT"
             echo 'windows={"arch":["amd64"]}' >> "$GITHUB_OUTPUT"
@@ -69,6 +90,7 @@ jobs:
     # The glibc family. The daily profile builds only amd64 - the Linux target the product ships;
     # musl and the other architectures stay behind profile=full.
     needs: plan
+    if: needs.plan.outputs.profile != 'jiejiebox'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -266,6 +288,7 @@ jobs:
 
   windows:
     needs: plan
+    if: needs.plan.outputs.profile != 'jiejiebox' || needs.plan.outputs.reuse != 'true'
     runs-on: windows-2022
     env:
       SCCACHE_ARM64_VERSION: 0.12.0
@@ -364,6 +387,7 @@ jobs:
 
   android:
     needs: plan
+    if: needs.plan.outputs.profile != 'jiejiebox' || needs.plan.outputs.reuse != 'true'
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -765,6 +789,53 @@ jobs:
         with:
           path: artifacts/
 
+      - name: Download reusable Android arm64 artifact
+        if: inputs.reuse_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: cronet-android-arm64
+          path: artifacts/cronet-android-arm64
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download reusable Android amd64 artifact
+        if: inputs.reuse_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: cronet-android-amd64
+          path: artifacts/cronet-android-amd64
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download reusable Windows amd64 artifact
+        if: inputs.reuse_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: cronet-windows-amd64
+          path: artifacts/cronet-windows-amd64
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify the reusable artifacts came from the same native inputs
+        if: inputs.reuse_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
+        run: |
+          set -euo pipefail
+          seed_sha=$(gh api "repos/${{ github.repository }}/actions/runs/${REUSE_RUN_ID}" --jq .head_sha)
+          echo "seed run ${REUSE_RUN_ID}: head_sha=${seed_sha}, this run=${GITHUB_SHA}"
+          # The patch that adds this input changes no native-input file, so the seed commit
+          # generally differs from GITHUB_SHA by workflow/build-naive changes. Compare the inputs
+          # that actually produce the native archives instead of comparing commit ids.
+          git fetch --no-tags --depth=1 origin "${seed_sha}"
+          if ! git diff --quiet "${seed_sha}" "${GITHUB_SHA}" -- naiveproxy cmd/build-naive/cmd_build.go cmd/build-naive/cmd.go; then
+            git diff --stat "${seed_sha}" "${GITHUB_SHA}" -- naiveproxy cmd/build-naive/cmd_build.go cmd/build-naive/cmd.go >&2
+            echo "the reusable artifacts were built from different native inputs" >&2
+            exit 1
+          fi
+          echo "the reusable artifacts came from the same native inputs"
+
       - name: Every target this profile promises must be a real artifact
         # A run where one platform was cancelled and the others succeeded used to publish whatever it
         # had: the merged tree still contains every lib directory (the unbuilt ones keep the previous
@@ -793,6 +864,17 @@ jobs:
                   ("cronet-darwin-arm64", "lib/darwin_arm64", "macho", 0x0100000C, ["libcronet.a"]),
                   ("cronet-ios-arm64", "lib/ios_arm64", "macho", 0x0100000C, ["libcronet.a"]),
                   ("cronet-android-arm64", "lib/android_arm64", "elf", 183, ["libcronet.a"]),
+              ]
+          elif profile == "jiejiebox":
+              # These are the lib modules the shipped JiejieBox clients actually select: Android
+              # arm64 and x86_64, Windows amd64, macOS arm64 and iOS arm64. linux/amd64 is not part
+              # of this profile; neither is a simulator or any of the other 24 lib modules.
+              promises = [
+                  ("cronet-android-arm64", "lib/android_arm64", "elf", 183, ["libcronet.a"]),
+                  ("cronet-android-amd64", "lib/android_amd64", "elf", 62, ["libcronet.a"]),
+                  ("cronet-windows-amd64", "lib/windows_amd64", "pe", 0x8664, ["libcronet.dll"]),
+                  ("cronet-darwin-arm64", "lib/darwin_arm64", "macho", 0x0100000C, ["libcronet.a"]),
+                  ("cronet-ios-arm64", "lib/ios_arm64", "macho", 0x0100000C, ["libcronet.a"]),
               ]
           else:
               print("full profile: the matrix is the promise, not a fixed platform list")
@@ -922,8 +1004,42 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
+      - name: Fetch the previously published tree
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code origin "refs/heads/${TARGET_BRANCH}" >/dev/null 2>&1; then
+            git fetch --no-tags --depth=1 origin "${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+          else
+            echo "no previous ${TARGET_BRANCH} branch to fetch"
+          fi
+
+      - name: Archive the previous published tip
+        # The untouched lib modules stay in all/go.mod at their previous pseudo-versions. Those
+        # versions name commits in the previous go-branch history, so that history must remain
+        # reachable after the force push below.
+        run: |
+          set -euo pipefail
+          previous=$(git ls-remote origin "refs/heads/${TARGET_BRANCH}" | cut -f1)
+          if [ -z "${previous}" ]; then
+            echo "no previous ${TARGET_BRANCH} branch to preserve"
+            exit 0
+          fi
+          tag="archive/${TARGET_BRANCH}-previous-${previous:0:12}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "already archived ${previous} at ${tag}"
+          else
+            git push origin "${previous}:refs/tags/${tag}"
+          fi
+
       - name: Publish
-        run: go run ./cmd/build-naive publish --branch ${{ env.TARGET_BRANCH }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ "${{ inputs.profile || 'main' }}" = "jiejiebox" ]; then
+            extra+=(--targets "android_arm64,android_amd64,windows_amd64,darwin_arm64,ios_arm64")
+            extra+=(--previous-ref "origin/${TARGET_BRANCH}")
+          fi
+          go run ./cmd/build-naive publish --branch "${TARGET_BRANCH}" "${extra[@]}"
 
       - name: Record the published revision
         id: published

@@ -15,7 +15,11 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var publishBranch string
+var (
+	publishBranch      string
+	publishTargets     string
+	publishPreviousRef string
+)
 
 var commandPublish = &cobra.Command{
 	Use:   "publish",
@@ -27,6 +31,8 @@ var commandPublish = &cobra.Command{
 
 func init() {
 	commandPublish.Flags().StringVar(&publishBranch, "branch", "go", "Target branch to publish to")
+	commandPublish.Flags().StringVar(&publishTargets, "targets", "", "Comma-separated lib target directories refreshed by this build; empty publishes every lib in the checkout")
+	commandPublish.Flags().StringVar(&publishPreviousRef, "previous-ref", "", "Git ref of the previous published tree used for carried-over libs (default origin/<branch>)")
 	mainCommand.AddCommand(commandPublish)
 }
 
@@ -40,6 +46,19 @@ func publish() {
 	// answers it with the environment below rather than by renaming the module.
 	modulePath := readModulePath(projectRoot)
 	environment := publishEnvironment(projectRoot, modulePath)
+
+	requestedTargets, err := parsePublishTargets(publishTargets)
+	if err != nil {
+		log.Fatalf("invalid --targets: %v", err)
+	}
+	partialPublish := len(requestedTargets) > 0
+	previousRef := strings.TrimSpace(publishPreviousRef)
+	if partialPublish && previousRef == "" {
+		previousRef = "origin/" + publishBranch
+	}
+	if partialPublish && !gitRefAvailable(projectRoot, previousRef) {
+		log.Fatalf("previous published ref %q is not available; fetch it before publishing with --targets", previousRef)
+	}
 
 	temporaryDirectory, err := os.MkdirTemp("", "cronet-go-publish-")
 	if err != nil {
@@ -55,9 +74,29 @@ func publish() {
 	// === Step 1: Push main module + lib submodules ===
 	log.Print("Step 1: Publishing main module and lib submodules...")
 
-	copyDirectory(filepath.Join(projectRoot, "lib"), filepath.Join(temporaryDirectory, "lib"))
-	copyDirectory(filepath.Join(projectRoot, "include"), filepath.Join(temporaryDirectory, "include"))
-	copyFile(filepath.Join(projectRoot, "include_cgo.go"), filepath.Join(temporaryDirectory, "include_cgo.go"))
+	if partialPublish {
+		// A partial publish carries every library it did not rebuild at its previous published
+		// version. Start that half of the module tree from the previously published commit, not
+		// from main: main's checked-in lib/ is a mixture of older generations. HEAD still supplies
+		// the Go sources and other module files for the new commit.
+		runCommand(temporaryDirectory, "git", "restore", "--source="+previousRef, "--staged", "--worktree", "--", "lib", "all", "include", "include_cgo.go")
+		availableTargets, err := libTargetDirectories(temporaryDirectory)
+		if err != nil {
+			log.Fatalf("failed to read previous lib targets: %v", err)
+		}
+		if err := validatePublishTargets(availableTargets, requestedTargets); err != nil {
+			log.Fatalf("invalid --targets: %v", err)
+		}
+		for _, target := range requestedTargets {
+			copyDirectory(filepath.Join(projectRoot, "lib", target), filepath.Join(temporaryDirectory, "lib", target))
+		}
+		copyDirectory(filepath.Join(projectRoot, "include"), filepath.Join(temporaryDirectory, "include"))
+		copyFile(filepath.Join(projectRoot, "include_cgo.go"), filepath.Join(temporaryDirectory, "include_cgo.go"))
+	} else {
+		copyDirectory(filepath.Join(projectRoot, "lib"), filepath.Join(temporaryDirectory, "lib"))
+		copyDirectory(filepath.Join(projectRoot, "include"), filepath.Join(temporaryDirectory, "include"))
+		copyFile(filepath.Join(projectRoot, "include_cgo.go"), filepath.Join(temporaryDirectory, "include_cgo.go"))
+	}
 
 	// Use -f (force add) to include .gitignore'd files
 	runCommand(temporaryDirectory, "git", "add", "-f", "-A")
@@ -65,7 +104,10 @@ func publish() {
 	// The libraries this run actually rebuilt are the ones that differ from the parent commit. A
 	// profile publishes the whole module tree, so the commit is also the only place that records
 	// which targets are new in it and which are carried over from earlier builds.
-	refreshedTargets := changedLibraryTargets(temporaryDirectory)
+	refreshedTargets := requestedTargets
+	if !partialPublish {
+		refreshedTargets = changedLibraryTargets(temporaryDirectory)
+	}
 
 	commitMessage := fmt.Sprintf("Build from %s", mainCommit[:8])
 	if len(refreshedTargets) > 0 {
@@ -77,6 +119,10 @@ func publish() {
 
 	firstCommit := strings.TrimSpace(runCommandOutput(temporaryDirectory, "git", "rev-parse", "HEAD"))
 	commitTime := getCommitTime(temporaryDirectory, firstCommit)
+	allTargets, err := libTargetDirectories(temporaryDirectory)
+	if err != nil {
+		log.Fatalf("failed to read lib targets: %v", err)
+	}
 
 	// The lib submodules have no tags of their own - a tag such as v0.0.1-143.0.7499.109-2 belongs to
 	// the root module - so their canonical pseudo-version is always the v0.0.0 form.
@@ -95,28 +141,36 @@ func publish() {
 	log.Print("Step 2: Generating all package...")
 
 	libDirectory := filepath.Join(temporaryDirectory, "lib")
-	libEntries, err := os.ReadDir(libDirectory)
-	if err != nil {
-		log.Fatalf("failed to read lib directory: %v", err)
-	}
-
-	var builtTargets []string
-	for _, entry := range libEntries {
-		if entry.IsDir() {
-			builtTargets = append(builtTargets, entry.Name())
-		}
-	}
-
-	if len(builtTargets) == 0 {
+	if len(allTargets) == 0 {
 		log.Fatal("no lib directories found")
 	}
 
-	generateAllPackage(temporaryDirectory, modulePath, rootVersion, libVersion, builtTargets)
+	libVersions := make(map[string]string, len(allTargets))
+	if partialPublish {
+		previousVersions, err := parseLibraryVersionsFromAllGoMod(filepath.Join(temporaryDirectory, "all", "go.mod"), modulePath)
+		if err != nil {
+			log.Fatalf("failed to read previous lib versions: %v", err)
+		}
+		libVersions, err = libraryVersionsForPublish(allTargets, requestedTargets, libVersion, previousVersions)
+		if err != nil {
+			log.Fatalf("failed to build published lib versions: %v", err)
+		}
+	} else {
+		for _, target := range allTargets {
+			libVersions[target] = libVersion
+		}
+	}
+
+	generateAllPackage(temporaryDirectory, modulePath, rootVersion, allTargets, libVersions)
 
 	// Pin every lib submodule at the root module version it is published with. The submodules do not
 	// import the root module, but a consumer that fetches a lib module alone then still sees which
 	// binding release it belongs to.
-	fixLibSubmoduleVersions(libDirectory, builtTargets, rootVersion)
+	updatedTargets := requestedTargets
+	if !partialPublish {
+		updatedTargets = allTargets
+	}
+	fixLibSubmoduleVersions(libDirectory, updatedTargets, rootVersion)
 
 	allDirectory := filepath.Join(temporaryDirectory, "all")
 	runGoModTidy(allDirectory, environment)
@@ -139,10 +193,127 @@ func publish() {
 	log.Printf("Published %s branch at %s", publishBranch, secondCommit)
 	log.Printf("  root module %s", publishedVersion)
 	log.Printf("  lib submodules %s", libVersion)
-	log.Printf("  native targets: %s", strings.Join(builtTargets, " "))
+	log.Printf("  native targets: %s", strings.Join(allTargets, " "))
 	if len(refreshedTargets) > 0 {
 		log.Printf("  rebuilt in this run: %s", strings.Join(refreshedTargets, " "))
 	}
+}
+
+// parsePublishTargets reads the explicit list of lib directories refreshed by this publish.
+// An empty list keeps the legacy behaviour: every lib in the checkout is published at the new
+// version.
+func parsePublishTargets(raw string) ([]string, error) {
+	var targets []string
+	seen := make(map[string]bool)
+	for _, field := range strings.Split(raw, ",") {
+		field = strings.TrimSpace(field)
+		if field == "" {
+			continue
+		}
+		if strings.ContainsAny(field, `/\`) || field == "." || field == ".." {
+			return nil, fmt.Errorf("invalid target %q", field)
+		}
+		if seen[field] {
+			continue
+		}
+		seen[field] = true
+		targets = append(targets, field)
+	}
+	sort.Strings(targets)
+	return targets, nil
+}
+
+func libTargetDirectories(directory string) ([]string, error) {
+	entries, err := os.ReadDir(filepath.Join(directory, "lib"))
+	if err != nil {
+		return nil, err
+	}
+	var targets []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			targets = append(targets, entry.Name())
+		}
+	}
+	sort.Strings(targets)
+	return targets, nil
+}
+
+func validatePublishTargets(available, requested []string) error {
+	known := make(map[string]bool, len(available))
+	for _, target := range available {
+		known[target] = true
+	}
+	for _, target := range requested {
+		if !known[target] {
+			return fmt.Errorf("unknown lib target %q", target)
+		}
+	}
+	return nil
+}
+
+func parseLibraryVersionsFromAllGoMod(path, modulePath string) (map[string]string, error) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	prefix := modulePath + "/lib/"
+	versions := make(map[string]string)
+	for _, line := range strings.Split(string(content), "\n") {
+		if index := strings.Index(line, "//"); index >= 0 {
+			line = line[:index]
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 2 || !strings.HasPrefix(fields[0], prefix) {
+			continue
+		}
+		target := strings.TrimPrefix(fields[0], prefix)
+		if target == "" || strings.Contains(target, "/") {
+			continue
+		}
+		versions[target] = fields[1]
+	}
+	if len(versions) == 0 {
+		return nil, fmt.Errorf("%s has no %s/lib/* requirements", path, modulePath)
+	}
+	return versions, nil
+}
+
+// libraryVersionsForPublish assigns the new version only to the libs this publish refreshes.
+// Every other lib keeps the version it had in the previous published tree, so all/go.mod keeps
+// pointing a consumer at the bytes that were actually built for that module version.
+func libraryVersionsForPublish(allTargets, refreshed []string, newVersion string, previous map[string]string) (map[string]string, error) {
+	refreshedSet := make(map[string]bool, len(refreshed))
+	for _, target := range refreshed {
+		refreshedSet[target] = true
+	}
+	available := make(map[string]bool, len(allTargets))
+	for _, target := range allTargets {
+		available[target] = true
+	}
+	for target := range refreshedSet {
+		if !available[target] {
+			return nil, fmt.Errorf("unknown lib target %q", target)
+		}
+	}
+	versions := make(map[string]string, len(allTargets))
+	for _, target := range allTargets {
+		if refreshedSet[target] {
+			versions[target] = newVersion
+			continue
+		}
+		oldVersion, ok := previous[target]
+		if !ok || oldVersion == "" {
+			return nil, fmt.Errorf("no previous version for carried-over lib/%s", target)
+		}
+		versions[target] = oldVersion
+	}
+	return versions, nil
+}
+
+func gitRefAvailable(directory, ref string) bool {
+	command := exec.Command("git", "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	command.Dir = directory
+	return command.Run() == nil
 }
 
 // readModulePath returns the module path declared by the go.mod at the project root.
@@ -262,30 +433,34 @@ func getCommitTime(directory, commitHash string) time.Time {
 	return t
 }
 
-func generateAllPackage(directory, modulePath, rootVersion, libVersion string, builtTargets []string) {
+func generateAllPackage(directory, modulePath, rootVersion string, targets []string, libVersions map[string]string) {
 	allDirectory := filepath.Join(directory, "all")
 	err := os.MkdirAll(allDirectory, 0o755)
 	if err != nil {
 		log.Fatalf("failed to create all directory: %v", err)
 	}
 
-	generateAllGoMod(allDirectory, modulePath, rootVersion, libVersion, builtTargets)
+	generateAllGoMod(allDirectory, modulePath, rootVersion, targets, libVersions)
 
-	for _, targetName := range builtTargets {
+	for _, targetName := range targets {
 		generatePlatformImportFile(allDirectory, modulePath, targetName)
 	}
 
-	log.Printf("Generated all package with %d platforms", len(builtTargets))
+	log.Printf("Generated all package with %d platforms", len(targets))
 }
 
-func generateAllGoMod(allDirectory, modulePath, rootVersion, libVersion string, builtTargets []string) {
+func generateAllGoMod(allDirectory, modulePath, rootVersion string, targets []string, libVersions map[string]string) {
 	var builder strings.Builder
 	builder.WriteString("module " + modulePath + "/all\n\n")
 	builder.WriteString("go 1.20\n\n")
 	builder.WriteString("require (\n")
 	fmt.Fprintf(&builder, "\t%s %s\n", modulePath, rootVersion)
-	for _, targetName := range builtTargets {
-		fmt.Fprintf(&builder, "\t%s/lib/%s %s\n", modulePath, targetName, libVersion)
+	for _, targetName := range targets {
+		version, ok := libVersions[targetName]
+		if !ok || version == "" {
+			log.Fatalf("no published version for lib/%s", targetName)
+		}
+		fmt.Fprintf(&builder, "\t%s/lib/%s %s\n", modulePath, targetName, version)
 	}
 	builder.WriteString(")\n")
 
