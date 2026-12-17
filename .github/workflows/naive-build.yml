@@ -226,7 +226,7 @@ jobs:
     # is the owner - so nothing from a fork runs until a human with write access approves it.
     # 2026-12-17: the owner's self-hosted Mac became unreliable (upload stalled / queue stalled);
     # switch to GitHub-hosted macOS runner. Repo is public, so hosted macOS minutes are available.
-    runs-on: macos-15-intel
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.darwin) }}
