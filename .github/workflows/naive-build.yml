@@ -17,7 +17,7 @@ on:
         type: boolean
         default: false
       reuse_run_id:
-        description: 'Optional: with profile=jiejiebox, reuse the android-arm64, android-amd64 and windows-amd64 artifacts of this earlier run (its naiveproxy gitlink and cmd_build.go/cmd.go must match) and build only darwin/arm64 and ios/arm64'
+        description: 'Optional: with profile=jiejiebox, reuse all five fresh artifacts (android-arm64, android-amd64, windows-amd64, darwin-arm64, ios-arm64) of this earlier run (its naiveproxy gitlink and cmd_build.go/cmd.go must match); no build job runs'
         type: string
         required: false
         default: ''
@@ -64,10 +64,20 @@ jobs:
           reuse=false
           if [ -n "${{ inputs.reuse_run_id }}" ]; then
             reuse=true
-          fi
-          if [ "$reuse" = true ] && [ "$profile" != jiejiebox ]; then
-            echo "reuse_run_id is only supported with profile=jiejiebox" >&2
-            exit 1
+            if [ "$profile" != jiejiebox ]; then
+              echo "reuse_run_id is only supported with profile=jiejiebox" >&2
+              exit 1
+            fi
+            # Reuse is all-or-nothing: one seed run must already carry the complete five-target
+            # artifact set.  When it does, no native build job runs (there is nothing left to
+            # build); a partial seed run fails here instead of silently rebuilding or publishing
+            # a partial generation.
+            for artifact in cronet-android-arm64 cronet-android-amd64 cronet-windows-amd64 cronet-darwin-arm64 cronet-ios-arm64; do
+              if ! GH_TOKEN="${{ github.token }}" gh api "repos/${{ github.repository }}/actions/runs/${{ inputs.reuse_run_id }}/artifacts?per_page=100" --jq ".artifacts[] | select(.name == \"$artifact\" and .expired == false) | .id" | grep -q .; then
+                echo "reuse_run_id=${{ inputs.reuse_run_id }} has no unexpired $artifact artifact; the all-target reuse needs all five" >&2
+                exit 1
+              fi
+            done
           fi
           echo "reuse=$reuse" >> "$GITHUB_OUTPUT"
           if [ "$profile" = full ]; then
@@ -215,6 +225,7 @@ jobs:
 
   darwin:
     needs: plan
+    if: needs.plan.outputs.profile != 'jiejiebox' || needs.plan.outputs.reuse != 'true'
     # The owner's Mac, not the hosted image: `macos-26` was not being assigned (the two darwin
     # legs sat queued while every other target finished), and these are the only targets that need
     # a Mac. Both matrix legs share this one self-hosted slot and therefore run one after the
@@ -815,6 +826,24 @@ jobs:
         with:
           name: cronet-windows-amd64
           path: artifacts/cronet-windows-amd64
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download reusable Darwin arm64 artifact
+        if: inputs.reuse_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: cronet-darwin-arm64
+          path: artifacts/cronet-darwin-arm64
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download reusable iOS arm64 artifact
+        if: inputs.reuse_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: cronet-ios-arm64
+          path: artifacts/cronet-ios-arm64
           run-id: ${{ inputs.reuse_run_id }}
           github-token: ${{ github.token }}
 
