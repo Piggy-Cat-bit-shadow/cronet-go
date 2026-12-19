@@ -52,7 +52,9 @@ func (c BidirectionalStream) Destroy() bool {
 	if entry != nil {
 		entry.destroyed.Store(true)
 	}
-	return C.bidirectional_stream_destroy((*C.bidirectional_stream)(unsafe.Pointer(c.ptr))) == 0
+	// The C implementation returns 1 after posting the asynchronous deletion;
+	// unlike start/read/write this is not a zero-on-success result code.
+	return C.bidirectional_stream_destroy((*C.bidirectional_stream)(unsafe.Pointer(c.ptr))) != 0
 }
 
 // DisableAutoFlush disables or enables auto flush. By default, data is flushed after

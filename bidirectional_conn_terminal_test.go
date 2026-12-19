@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/pipe"
 )
 
@@ -58,6 +59,7 @@ func newCallbackTestConn(t *testing.T) (*BidirectionalConn, *bidirectionalHandle
 		ctx:            context.Background(),
 		abortContext:   context.Background(),
 		stream:         stream,
+		logger:         logger.NOP(),
 		close:          make(chan struct{}),
 		done:           make(chan struct{}),
 		ready:          make(chan struct{}),

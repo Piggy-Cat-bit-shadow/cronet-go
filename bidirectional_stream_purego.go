@@ -35,7 +35,9 @@ func (s BidirectionalStream) Destroy() bool {
 	if entry != nil {
 		entry.destroyed.Store(true)
 	}
-	return cronet.BidirectionalStreamDestroy(s.ptr) == 0
+	// The C implementation returns 1 after posting the asynchronous deletion;
+	// unlike start/read/write this is not a zero-on-success result code.
+	return cronet.BidirectionalStreamDestroy(s.ptr) != 0
 }
 
 // Start starts the stream by sending request to |url| using |method| and |headers|.

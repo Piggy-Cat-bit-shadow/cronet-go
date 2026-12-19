@@ -2,9 +2,18 @@ package cronet
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
 	"strings"
 	"time"
 )
+
+func validateCronetIntOption(name string, value uint64) error {
+	if value > math.MaxInt32 {
+		return fmt.Errorf("%s %d exceeds Cronet's signed 32-bit option range (max %d)", name, value, int64(math.MaxInt32))
+	}
+	return nil
+}
 
 func (p EngineParams) SetExperimentalOption(key string, value any) error {
 	options := strings.TrimSpace(p.ExperimentalOptions())
@@ -77,6 +86,12 @@ func (p EngineParams) SetUseDnsHttpsSvcb(enable bool) error {
 }
 
 func (p EngineParams) SetHTTP2Options(sessionMaxReceiveWindowSize, initialWindowSize uint64) error {
+	if err := validateCronetIntOption("session_max_recv_window_size", sessionMaxReceiveWindowSize); err != nil {
+		return err
+	}
+	if err := validateCronetIntOption("initial_window_size", initialWindowSize); err != nil {
+		return err
+	}
 	return p.SetExperimentalOption("HTTP2Options", map[string]any{
 		"session_max_recv_window_size": sessionMaxReceiveWindowSize,
 		"initial_window_size":          initialWindowSize,
@@ -91,6 +106,16 @@ func (p EngineParams) SetHTTP2Options(sessionMaxReceiveWindowSize, initialWindow
 // congestion control algorithm (QuicConfig::HasClientRequestedIndependentOption reads
 // client_connection_options_ when the perspective is client).
 func (p EngineParams) SetQUICOptions(connectionOptions string, clientConnectionOptions string, initialStreamRecvWindowSize, initialSessionRecvWindowSize uint64) error {
+	// These fields are parsed by base::DictValue::FindInt in
+	// components/cronet/url_request_context_config.cc. Values outside int32 are
+	// parsed as JSON doubles, make FindInt return nullopt, and silently leave
+	// the previous/default window in place. Reject them before touching JSON.
+	if err := validateCronetIntOption("initial_stream_recv_window_size", initialStreamRecvWindowSize); err != nil {
+		return err
+	}
+	if err := validateCronetIntOption("initial_session_recv_window_size", initialSessionRecvWindowSize); err != nil {
+		return err
+	}
 	options := map[string]any{}
 	if connectionOptions != "" {
 		options["connection_options"] = connectionOptions
