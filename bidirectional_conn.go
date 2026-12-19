@@ -16,7 +16,7 @@ import (
 type BidirectionalConn struct {
 	ctx              context.Context
 	abortContext     context.Context
-	stream           BidirectionalStream
+	stream           bidirectionalStream
 	logger           logger.ContextLogger
 	cancelled        bool
 	readWaitHeaders  bool
@@ -34,12 +34,18 @@ type BidirectionalConn struct {
 	writeSemaphore   chan struct{}
 	readDone         chan struct{}
 	writeDone        chan struct{}
+	readEOF          chan struct{}
 	doneOnce         sync.Once
 	readDoneOnce     sync.Once
 	writeDoneOnce    sync.Once
+	readEOFOnce      sync.Once
 	onTerminate      func()
-	readDeadline     pipe.Deadline
-	writeDeadline    pipe.Deadline
+	// destroyStream is the native stream teardown. It is normally the real
+	// Destroy plus the callback-map cleanup, and is replaceable only so the
+	// callback state machine can be exercised without loading a native engine.
+	destroyStream func()
+	readDeadline  pipe.Deadline
+	writeDeadline pipe.Deadline
 	// readPinned and writePinned hold the buffer the in-flight native operation is using.
 	//
 	// # Why the lifetime has to be tracked per operation
@@ -60,6 +66,18 @@ type BidirectionalConn struct {
 	// The callback is the only event that proves the window is closed, so the unpin lives there.
 	readPinned  pinnedBuffer
 	writePinned pinnedBuffer
+}
+
+// bidirectionalStream is the narrow surface the connection needs from the
+// native stream. The concrete BidirectionalStream implements it for both
+// bindings; the interface also lets the callback/ownership state machine be
+// driven by a deterministic peer without loading an engine.
+type bidirectionalStream interface {
+	Start(method string, url string, headers map[string]string, priority int, endOfStream bool) bool
+	Read(buffer []byte) int
+	Write(buffer []byte, endOfStream bool) int
+	Cancel()
+	Destroy() bool
 }
 
 // pinnedBuffer holds a Go slice alive across a native async operation.
@@ -136,12 +154,18 @@ func (e StreamEngine) CreateConn(ctx context.Context, l logger.ContextLogger, re
 		writeSemaphore:   make(chan struct{}, 1),
 		readDone:         make(chan struct{}),
 		writeDone:        make(chan struct{}),
+		readEOF:          make(chan struct{}),
 		readDeadline:     pipe.MakeDeadline(),
 		writeDeadline:    pipe.MakeDeadline(),
 	}
 	conn.readSemaphore <- struct{}{}
 	conn.writeSemaphore <- struct{}{}
-	conn.stream = e.CreateStream(&bidirectionalHandler{BidirectionalConn: conn})
+	stream := e.CreateStream(&bidirectionalHandler{BidirectionalConn: conn})
+	conn.stream = stream
+	conn.destroyStream = func() {
+		stream.Destroy()
+		cleanupBidirectionalStream(stream.ptr)
+	}
 	return conn
 }
 
@@ -201,8 +225,14 @@ func (c *BidirectionalConn) terminate(err error) {
 		c.err = err
 		close(c.done)
 		onTerminate = c.onTerminate
-		c.stream.Destroy()
-		cleanupBidirectionalStream(c.stream.ptr)
+		if c.destroyStream != nil {
+			c.destroyStream()
+		} else {
+			c.stream.Destroy()
+			if stream, ok := c.stream.(BidirectionalStream); ok {
+				cleanupBidirectionalStream(stream.ptr)
+			}
+		}
 	})
 	c.access.Unlock()
 
@@ -212,7 +242,6 @@ func (c *BidirectionalConn) terminate(err error) {
 	//
 	// Every caller of terminate is either a TERMINAL callback or a local failure:
 	//
-	//	OnReadCompleted (bytesRead == 0)  the read already unpinned above
 	//	OnSucceeded / OnFailed / OnCanceled
 	//	                                  the header guarantees "no further callback methods will
 	//	                                  be invoked" for all three
@@ -240,11 +269,22 @@ func (c *BidirectionalConn) Read(p []byte) (n int, err error) {
 		return 0, nil
 	}
 
+	// Terminal close/error takes priority over the normal remote half-close,
+	// since both channels may already be closed by the time a new Read runs.
 	select {
 	case <-c.close:
 		return 0, net.ErrClosed
 	case <-c.done:
 		return 0, c.err
+	default:
+	}
+	select {
+	case <-c.close:
+		return 0, net.ErrClosed
+	case <-c.done:
+		return 0, c.err
+	case <-c.readEOF:
+		return 0, io.EOF
 	case <-c.readSemaphore:
 	}
 	defer func() { c.readSemaphore <- struct{}{} }()
@@ -263,6 +303,12 @@ func (c *BidirectionalConn) Read(p []byte) (n int, err error) {
 		return 0, c.err
 	default:
 	}
+	select {
+	case <-c.readEOF:
+		c.access.Unlock()
+		return 0, io.EOF
+	default:
+	}
 	// Pin BEFORE the native call. The native side writes into p asynchronously and reports
 	// completion through OnReadCompleted, so the array must stay alive from here until that
 	// callback runs -- which is why the corresponding release is in the callback, not here.
@@ -272,7 +318,12 @@ func (c *BidirectionalConn) Read(p []byte) (n int, err error) {
 
 	select {
 	case bytesRead := <-c.read:
+		if bytesRead == 0 {
+			return 0, io.EOF
+		}
 		return bytesRead, nil
+	case <-c.readEOF:
+		return 0, io.EOF
 	case <-c.readDeadline.Wait():
 		c.access.Lock()
 		c.cancelLocked()
@@ -468,7 +519,15 @@ func (c *bidirectionalHandler) OnReadCompleted(stream BidirectionalStream, bytes
 	c.readPinned.release()
 
 	if bytesRead == 0 {
-		c.terminate(io.EOF)
+		// The C callback contract (include/bidirectional_stream_c.h) makes a
+		// zero-byte read a HALF close: the remote will send no more data, but
+		// the local write direction remains live until it reaches its own
+		// terminal state. Native OnDataRead(0) only moves read_state_ to
+		// READING_DONE and invokes OnSucceeded after WRITING_DONE as well.
+		// Terminating here used to destroy the stream and unpin writePinned
+		// while a native write was still reading the caller's slice.
+		c.readEOFOnce.Do(func() { close(c.readEOF) })
+		c.readDoneOnce.Do(func() { close(c.readDone) })
 		return
 	}
 
