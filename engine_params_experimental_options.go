@@ -15,6 +15,13 @@ func validateCronetIntOption(name string, value uint64) error {
 	return nil
 }
 
+func validateCronetSignedIntOption(name string, value int) error {
+	if int64(value) < math.MinInt32 || int64(value) > math.MaxInt32 {
+		return fmt.Errorf("%s %d exceeds Cronet's signed 32-bit option range", name, value)
+	}
+	return nil
+}
+
 func (p EngineParams) SetExperimentalOption(key string, value any) error {
 	options := strings.TrimSpace(p.ExperimentalOptions())
 
@@ -136,6 +143,15 @@ func (p EngineParams) SetQUICOptions(connectionOptions string, clientConnectionO
 }
 
 func (p EngineParams) SetSocketPoolOptions(maxPerPool, maxPerProxyChain, maxPerGroup int) error {
+	if err := validateCronetSignedIntOption("max_sockets_per_pool", maxPerPool); err != nil {
+		return err
+	}
+	if err := validateCronetSignedIntOption("max_sockets_per_proxy_chain", maxPerProxyChain); err != nil {
+		return err
+	}
+	if err := validateCronetSignedIntOption("max_sockets_per_group", maxPerGroup); err != nil {
+		return err
+	}
 	return p.SetExperimentalOption("SocketPoolOptions", map[string]any{
 		"max_sockets_per_pool":        maxPerPool,
 		"max_sockets_per_proxy_chain": maxPerProxyChain,

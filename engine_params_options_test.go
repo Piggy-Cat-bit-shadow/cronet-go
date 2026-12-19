@@ -2,6 +2,7 @@ package cronet
 
 import (
 	"math"
+	"strconv"
 	"testing"
 )
 
@@ -45,6 +46,43 @@ func TestQUICAndHTTP2WindowOptionsRejectValuesOutsideNativeInt(t *testing.T) {
 			// params object, so an invalid call is testable without a library.
 			if err := testCase.set(EngineParams{}); err == nil {
 				t.Fatalf("Set...Options accepted %d, which native FindInt ignores", tooLarge)
+			}
+		})
+	}
+}
+
+func TestSocketPoolOptionsRejectValuesOutsideNativeInt(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("this Go int cannot represent an out-of-int32 value")
+	}
+	tooHigh := int(int64(math.MaxInt32) + 1)
+	tooLow := int(int64(math.MinInt32) - 1)
+	for _, testCase := range []struct {
+		name string
+		set  func(EngineParams) error
+	}{
+		{
+			name: "max per pool high",
+			set: func(p EngineParams) error {
+				return p.SetSocketPoolOptions(tooHigh, 1, 1)
+			},
+		},
+		{
+			name: "max per proxy chain low",
+			set: func(p EngineParams) error {
+				return p.SetSocketPoolOptions(1, tooLow, 1)
+			},
+		},
+		{
+			name: "max per group high",
+			set: func(p EngineParams) error {
+				return p.SetSocketPoolOptions(1, 1, tooHigh)
+			},
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			if err := testCase.set(EngineParams{}); err == nil {
+				t.Fatal("SetSocketPoolOptions accepted a value outside Cronet's native int")
 			}
 		})
 	}

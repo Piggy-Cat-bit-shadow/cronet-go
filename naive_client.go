@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
@@ -47,6 +46,13 @@ const (
 	clientStateClosing
 	clientStateClosed
 )
+
+// streamConnector is the part of StreamEngine used by dialEarly. Keeping it
+// behind a small interface lets lifecycle tests exercise in-flight registration
+// without loading a native engine.
+type streamConnector interface {
+	CreateConn(ctx context.Context, l logger.ContextLogger, readWaitHeaders bool, writeWaitHeaders bool) *BidirectionalConn
+}
 
 // Naive control headers.
 //
@@ -135,7 +141,8 @@ type NaiveClient struct {
 	started                   chan struct{}
 	singleEngine              bool
 	engines                   []Engine
-	streamEngines             []StreamEngine
+	streamEngines             []streamConnector
+	lifecycleMu               sync.RWMutex
 	activeConnections         sync.WaitGroup
 	proxyWaitGroup            sync.WaitGroup
 	proxyCancel               context.CancelFunc
@@ -482,7 +489,11 @@ func (c *NaiveClient) Start() (err error) {
 	}
 
 	c.engines = engines
-	c.streamEngines = common.Map(engines, Engine.StreamEngine)
+	streamEngines := make([]streamConnector, len(engines))
+	for index, engine := range engines {
+		streamEngines[index] = engine.StreamEngine()
+	}
+	c.streamEngines = streamEngines
 
 	c.state.Store(uint32(clientStateRunning))
 	close(c.started)
@@ -573,6 +584,8 @@ func (c *NaiveClient) Engine() Engine {
 }
 
 func (c *NaiveClient) CloseAllConnections() {
+	c.lifecycleMu.RLock()
+	defer c.lifecycleMu.RUnlock()
 	if clientState(c.state.Load()) != clientStateRunning {
 		return
 	}
@@ -631,21 +644,30 @@ func (c *NaiveClient) dialDestination(address string, port uint16) M.Socksaddr {
 }
 
 func (c *NaiveClient) dialEarly(ctx context.Context, destination M.Socksaddr, forceQUIC bool) (NaiveConn, error) {
-	state := clientState(c.state.Load())
-	switch state {
-	case clientStateRunning:
-	case clientStateClosed, clientStateClosing:
-		return nil, net.ErrClosed
-	default:
-		select {
-		case <-c.started:
-			if clientState(c.state.Load()) != clientStateRunning {
-				return nil, net.ErrClosed
+dialGate:
+	for {
+		c.lifecycleMu.RLock()
+		switch clientState(c.state.Load()) {
+		case clientStateRunning:
+			// Keep the read lock through CreateConn, Start and active-connection
+			// registration. doClose takes the write lock before it snapshots the
+			// engines and waits; an in-flight dial therefore cannot register
+			// after Wait has already observed a zero count.
+			break dialGate
+		case clientStateClosed, clientStateClosing:
+			c.lifecycleMu.RUnlock()
+			return nil, net.ErrClosed
+		default:
+			c.lifecycleMu.RUnlock()
+			select {
+			case <-c.started:
+				continue
+			case <-c.ctx.Done():
+				return nil, c.ctx.Err()
 			}
-		case <-c.ctx.Done():
-			return nil, c.ctx.Err()
 		}
 	}
+	defer c.lifecycleMu.RUnlock()
 	headers := c.dialHeaders(destination, forceQUIC)
 
 	streamEngine := c.streamEngines[0]
@@ -753,6 +775,12 @@ func (c *NaiveClient) Close() error {
 }
 
 func (c *NaiveClient) doClose() error {
+	// Close has already changed the state to Closing. Taking the write lock
+	// waits out every dialEarly that observed Running and is still registering
+	// its connection, while new dials can no longer pass the state check.
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+
 	if c.proxyCancel != nil {
 		c.proxyCancel()
 	}
@@ -790,7 +818,10 @@ func (c *trackedNaiveConn) release() {
 }
 
 func (c *trackedNaiveConn) Close() error {
-	c.release()
+	// Closing the wrapper posts cancellation and may return before the native
+	// terminal callback. The active-connection reference is released only by
+	// that callback (onTerminate), so doClose cannot destroy the engine while
+	// Read/Write are still awaiting the terminal transition.
 	return c.NaiveConn.Close()
 }
 
