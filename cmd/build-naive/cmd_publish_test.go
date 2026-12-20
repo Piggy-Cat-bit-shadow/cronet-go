@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -250,6 +251,43 @@ func TestChangedLibraryTargetsFromPreviousRefAfterMultiGenerationRestore(t *test
 	}
 }
 
+func TestValidateNativeRefreshEvidenceRejectsOldNativeWithNewMetadata(t *testing.T) {
+	directory := setupPreviousRefRestoreFixture(t)
+	for _, target := range controlledPublishTargets {
+		if target == "windows_amd64" {
+			// New Go metadata only. The native DLL bytes stay identical to go.
+			writeTestFile(t, filepath.Join(directory, "lib", target, "go.mod"), "module example/lib/"+target+"\n\n// regenerated metadata for a newer root version\n")
+			continue
+		}
+		writeTestFile(t, filepath.Join(directory, "lib", target, "libcronet.a"), "fresh-artifact-for-"+target)
+	}
+	if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	// Both earlier gates pass: the target changed by metadata, and all five
+	// targets are present. Only native-payload evidence catches the old DLL.
+	actual := changedLibraryTargetsFrom(directory, "go")
+	if err := validateRefreshedTargets(controlledPublishTargets, actual); err != nil {
+		t.Fatalf("the metadata-only target should reach native refresh validation: %v", err)
+	}
+	err := validateNativeRefreshEvidence(directory, "go")
+	if err == nil || !strings.Contains(err.Error(), "metadata-only") || !strings.Contains(err.Error(), "windows_amd64") {
+		t.Fatalf("old native with new metadata must be rejected, got %v", err)
+	}
+
+	// Positive control: replacing all five native payloads passes the same gate.
+	fresh := setupPreviousRefRestoreFixture(t)
+	for _, target := range controlledPublishTargets {
+		writeTestFile(t, filepath.Join(fresh, "lib", target, filepath.Base(controlledNativeFiles[target])), "fresh-native-"+target)
+	}
+	if err := runTestCommand(fresh, "git", "add", "-f", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateNativeRefreshEvidence(fresh, "go"); err != nil {
+		t.Fatalf("five freshly changed native payloads must pass: %v", err)
+	}
+}
+
 func sortedAll29() []string {
 	allTargets := append([]string(nil), controlledPublishTargets...)
 	for index := 0; len(allTargets) < 29; index++ {
@@ -257,6 +295,131 @@ func sortedAll29() []string {
 	}
 	sort.Strings(allTargets)
 	return allTargets
+}
+
+func setupAtomicPublishRemote(t *testing.T) (work, oldTip, finalTip string) {
+	t.Helper()
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	if err := runTestCommand(t.TempDir(), "git", "init", "--bare", remote); err != nil {
+		t.Fatal(err)
+	}
+	work = gitRepository(t, remote)
+	for _, args := range [][]string{
+		{"git", "config", "user.name", "publish-atomic-test"},
+		{"git", "config", "user.email", "publish-atomic-test@example.invalid"},
+	} {
+		if err := runTestCommand(work, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTestFile(t, filepath.Join(work, "lib", "state.txt"), "old generation\n")
+	if err := runTestCommand(work, "git", "add", "-f", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestCommand(work, "git", "commit", "-m", "old official tip"); err != nil {
+		t.Fatal(err)
+	}
+	oldTip = strings.TrimSpace(runCommandOutput(work, "git", "rev-parse", "HEAD"))
+	if err := runTestCommand(work, "git", "push", "origin", "HEAD:refs/heads/go"); err != nil {
+		t.Fatal(err)
+	}
+	// Candidate first commit (stageable native tree) and final generated commit.
+	writeTestFile(t, filepath.Join(work, "lib", "state.txt"), "new native generation\n")
+	if err := runTestCommand(work, "git", "add", "-f", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestCommand(work, "git", "commit", "-m", "candidate native commit"); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(work, "all", "go.mod"), "module example/all\n")
+	if err := runTestCommand(work, "git", "add", "-f", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestCommand(work, "git", "commit", "-m", "generated all package"); err != nil {
+		t.Fatal(err)
+	}
+	finalTip = strings.TrimSpace(runCommandOutput(work, "git", "rev-parse", "HEAD"))
+	if err := runTestCommand(work, "git", "push", "--force", "origin", "HEAD:refs/heads/publish-staging-test"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := remoteBranchTip(work, "go"); err != nil || got != oldTip {
+		t.Fatalf("official go must still be old while staging exists: got %q err=%v", got, err)
+	}
+	return work, oldTip, finalTip
+}
+
+func TestAtomicPublishedTipOnlyMovesAfterFinalValidation(t *testing.T) {
+	for _, testCase := range []struct {
+		name     string
+		validate func() error
+	}{
+		{name: "success", validate: func() error { return nil }},
+		{name: "final module validation failure", validate: func() error { return fmt.Errorf("simulated final resolve failure") }},
+		{name: "cancelled before atomic update", validate: func() error { return context.Canceled }},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			work, oldTip, finalTip := setupAtomicPublishRemote(t)
+			err := pushPublishedTreeAfterValidation(work, "go", oldTip, testCase.validate)
+			gotTip, tipErr := remoteBranchTip(work, "go")
+			if tipErr != nil {
+				t.Fatal(tipErr)
+			}
+			if err != nil {
+				if gotTip != oldTip {
+					t.Fatalf("failed validation moved official go from %s to %s", oldTip, gotTip)
+				}
+				if gotTip == finalTip {
+					t.Fatal("failed validation exposed staged final commit on official go")
+				}
+				return
+			}
+			if gotTip != finalTip {
+				t.Fatalf("successful atomic publish: official go = %s, want %s", gotTip, finalTip)
+			}
+		})
+	}
+}
+
+func TestAtomicPublishedTipRefusesNewerConcurrentWriter(t *testing.T) {
+	work, oldTip, finalTip := setupAtomicPublishRemote(t)
+	remote := strings.TrimSpace(runCommandOutput(work, "git", "remote", "get-url", "origin"))
+	competitor := filepath.Join(t.TempDir(), "competitor")
+	if err := runTestCommand(filepath.Dir(competitor), "git", "clone", remote, competitor); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestCommand(competitor, "git", "checkout", "-B", "go", "origin/go"); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"git", "config", "user.name", "other-writer"},
+		{"git", "config", "user.email", "other-writer@example.invalid"},
+	} {
+		if err := runTestCommand(competitor, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTestFile(t, filepath.Join(competitor, "lib", "other.txt"), "another writer won\n")
+	if err := runTestCommand(competitor, "git", "add", "-f", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestCommand(competitor, "git", "commit", "-m", "competing official update"); err != nil {
+		t.Fatal(err)
+	}
+	otherTip := strings.TrimSpace(runCommandOutput(competitor, "git", "rev-parse", "HEAD"))
+	if err := runTestCommand(competitor, "git", "push", "origin", "HEAD:refs/heads/go"); err != nil {
+		t.Fatal(err)
+	}
+	err := pushPublishedTreeAfterValidation(work, "go", oldTip, nil)
+	if err == nil || !strings.Contains(err.Error(), "published tip changed") {
+		t.Fatalf("expected stale-tip refusal, got %v", err)
+	}
+	gotTip, tipErr := remoteBranchTip(work, "go")
+	if tipErr != nil {
+		t.Fatal(tipErr)
+	}
+	if gotTip != otherTip || gotTip == finalTip || gotTip == oldTip {
+		t.Fatalf("concurrent writer's official tip changed: got %s want %s", gotTip, otherTip)
+	}
 }
 
 func TestParsePublishTargets(t *testing.T) {
@@ -549,5 +712,19 @@ func TestNaiveBuildWorkflowCannotAutoPublishWideProfile(t *testing.T) {
 	}
 	if strings.Contains(publishJob, "github.event_name == 'push'") {
 		t.Error("a push event must never be able to publish native libraries")
+	}
+	releaseStart := strings.Index(text, "\n  release:\n")
+	if releaseStart < 0 {
+		t.Fatal("naive-build.yml has no release job")
+	}
+	releaseJob := text[releaseStart:]
+	if !strings.Contains(releaseJob, "if: github.event_name == 'workflow_dispatch' && needs.plan.outputs.profile == 'full'") {
+		t.Error("the legacy draft release must remain explicit manual full-profile only")
+	}
+	if !strings.Contains(releaseJob, "if: github.event.inputs.version != ''") {
+		t.Error("the legacy draft release must require its explicit version input")
+	}
+	if strings.Contains(publishJob, "gh release") {
+		t.Error("the controlled jiejiebox publish job must not create GitHub Releases")
 	}
 }

@@ -1269,6 +1269,11 @@ jobs:
 
   release:
     # Consumes the Linux artifacts, which only the full profile builds.
+    # This is the legacy manual full-profile draft-release path, disjoint from
+    # the controlled jiejiebox publish flow. It only runs for explicit
+    # workflow_dispatch profile=full and additionally requires the explicit
+    # version input. Retaining this broad legacy entry remains an owner
+    # decision; pushing go/main never reaches it.
     needs: [plan, linux, windows]
     if: github.event_name == 'workflow_dispatch' && needs.plan.outputs.profile == 'full'
     runs-on: ubuntu-22.04

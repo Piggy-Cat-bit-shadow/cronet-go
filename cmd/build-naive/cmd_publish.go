@@ -130,6 +130,17 @@ func publish() {
 	if partialPublish && !gitRefAvailable(projectRoot, previousRef) {
 		log.Fatalf("previous published ref %q is not available; fetch it before publishing with --targets", previousRef)
 	}
+	expectedPreviousTip, err := remoteBranchTip(projectRoot, publishBranch)
+	if err != nil {
+		log.Fatalf("failed to read previous published tip: %v", err)
+	}
+	if expectedPreviousTip != "" {
+		previousCommit := strings.TrimSpace(runCommandOutput(projectRoot, "git", "rev-parse", previousRef+"^{commit}"))
+		if previousCommit != expectedPreviousTip {
+			log.Fatalf("previous-ref %q is %s but origin/%s is %s; fetch/archive the actual published tip before publishing",
+				previousRef, previousCommit, publishBranch, expectedPreviousTip)
+		}
+	}
 
 	temporaryDirectory, err := os.MkdirTemp("", "cronet-go-publish-")
 	if err != nil {
@@ -178,6 +189,9 @@ func publish() {
 	if err := validateRefreshedTargets(requestedTargets, refreshedTargets); err != nil {
 		log.Fatalf("refusing publish: %v", err)
 	}
+	if err := validateNativeRefreshEvidence(temporaryDirectory, previousRef); err != nil {
+		log.Fatalf("refusing publish: %v", err)
+	}
 
 	commitMessage := fmt.Sprintf("Build from %s", mainCommit[:8])
 	if len(refreshedTargets) > 0 {
@@ -208,9 +222,19 @@ func publish() {
 		log.Fatalf("refusing publish: %v", err)
 	}
 
-	// Nothing has been written to the remote until the artifact manifest, the
-	// real changed-target set and the complete per-library version mapping agree.
-	runCommand(temporaryDirectory, "git", "push", "-f", "origin", "HEAD:refs/heads/"+publishBranch)
+	// Nothing has been written to the consuming branch. Stage the first commit
+	// on a disposable ref so the go command can resolve its canonical version;
+	// only the fully generated and verified second commit may update the
+	// published branch, through one lease-protected push below.
+	stagingBranch := "publish-staging-" + firstCommit[:12]
+	runCommand(temporaryDirectory, "git", "push", "--force", "origin", "HEAD:refs/heads/"+stagingBranch)
+	defer func() {
+		cleanup := exec.Command("git", "push", "origin", ":refs/heads/"+stagingBranch)
+		cleanup.Dir = projectRoot
+		if output, err := cleanup.CombinedOutput(); err != nil {
+			log.Printf("warning: could not delete staging ref %s: %v (%s)", stagingBranch, err, strings.TrimSpace(string(output)))
+		}
+	}()
 
 	// The root module does carry tags, so its pseudo-version has to be built on the highest tag that is
 	// reachable from the commit. v0.0.0-<time>-<sha> is not that version: it sorts *below* the
@@ -246,13 +270,28 @@ func publish() {
 
 	runCommand(temporaryDirectory, "git", "add", "-f", "-A")
 	runCommand(temporaryDirectory, "git", "commit", "-m", fmt.Sprintf("Generate all package for %s", rootVersion))
-	runCommand(temporaryDirectory, "git", "push", "origin", "HEAD:"+publishBranch)
-
 	secondCommit := strings.TrimSpace(runCommandOutput(temporaryDirectory, "git", "rev-parse", "HEAD"))
+	runCommand(temporaryDirectory, "git", "push", "--force", "origin", "HEAD:refs/heads/"+stagingBranch)
 
-	// Resolve the head again from the commit alone, the way a consumer does. This is not a cache
-	// lookup: the version is new, so the go command has to ask the repository for that commit.
-	publishedVersion := resolveModuleVersion(temporaryDirectory, environment, modulePath, secondCommit)
+	var publishedVersion string
+	err = pushPublishedTreeAfterValidation(temporaryDirectory, publishBranch, expectedPreviousTip, func() error {
+		finalVersions, err := parseLibraryVersionsFromAllGoMod(filepath.Join(allDirectory, "go.mod"), modulePath)
+		if err != nil {
+			return fmt.Errorf("read final all/go.mod: %w", err)
+		}
+		if err := validateLibraryVersionMapping(allTargets, refreshedTargets, libVersion, previousVersions, finalVersions); err != nil {
+			return fmt.Errorf("final all/go.mod mapping: %w", err)
+		}
+		version, err := resolveModuleVersionChecked(temporaryDirectory, environment, modulePath, secondCommit)
+		if err != nil {
+			return err
+		}
+		publishedVersion = version
+		return nil
+	})
+	if err != nil {
+		log.Fatalf("refusing publish: %v", err)
+	}
 
 	log.Printf("Published %s branch at %s", publishBranch, secondCommit)
 	log.Printf("  root module %s", publishedVersion)
@@ -634,23 +673,83 @@ func publishEnvironment(directory, modulePath string) []string {
 // resolveModuleVersion asks the go command for the canonical version of a commit, and fails the
 // publish when the commit cannot be resolved at all.
 func resolveModuleVersion(directory string, environment []string, modulePath, revision string) string {
+	version, err := resolveModuleVersionChecked(directory, environment, modulePath, revision)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return version
+}
+
+func resolveModuleVersionChecked(directory string, environment []string, modulePath, revision string) (string, error) {
 	log.Printf("Resolving %s@%s...", modulePath, revision[:12])
-	output := publishCommandOutput(directory, environment, "go", "mod", "download", "-json", modulePath+"@"+revision)
+	command := exec.Command("go", "mod", "download", "-json", modulePath+"@"+revision)
+	command.Dir = directory
+	command.Env = environment
+	command.Stderr = os.Stderr
+	raw, err := command.Output()
+	if err != nil {
+		return "", fmt.Errorf("resolve %s@%s: %w", modulePath, revision, err)
+	}
+	output := string(raw)
 	var download struct {
 		Version string
 		Error   string
 	}
-	err := json.Unmarshal([]byte(output), &download)
-	if err != nil {
-		log.Fatalf("failed to parse go mod download output for %s@%s: %v\n%s", modulePath, revision, err, output)
+	if err := json.Unmarshal(raw, &download); err != nil {
+		return "", fmt.Errorf("parse go mod download output for %s@%s: %w\n%s", modulePath, revision, err, output)
 	}
 	if download.Error != "" {
-		log.Fatalf("failed to resolve %s@%s: %s", modulePath, revision, download.Error)
+		return "", fmt.Errorf("resolve %s@%s: %s", modulePath, revision, download.Error)
 	}
 	if download.Version == "" {
-		log.Fatalf("go mod download returned no version for %s@%s:\n%s", modulePath, revision, output)
+		return "", fmt.Errorf("go mod download returned no version for %s@%s:\n%s", modulePath, revision, output)
 	}
-	return download.Version
+	return download.Version, nil
+}
+
+func remoteBranchTip(directory, branch string) (string, error) {
+	command := exec.Command("git", "ls-remote", "--heads", "origin", "refs/heads/"+branch)
+	command.Dir = directory
+	output, err := command.Output()
+	if err != nil {
+		return "", fmt.Errorf("git ls-remote %s: %w", branch, err)
+	}
+	fields := strings.Fields(string(output))
+	if len(fields) == 0 {
+		return "", nil
+	}
+	if len(fields) < 2 || fields[1] != "refs/heads/"+branch {
+		return "", fmt.Errorf("unexpected ls-remote output for %s: %q", branch, string(output))
+	}
+	return fields[0], nil
+}
+
+// pushPublishedTreeAfterValidation is the only writer of the consuming branch.
+// It runs the final validation callback first, re-reads the old remote tip,
+// and then performs one lease-protected push. If validation fails, is
+// cancelled, or another writer moved the branch, official go does not change.
+func pushPublishedTreeAfterValidation(directory, publishBranch, expectedPreviousTip string, validate func() error) error {
+	if validate != nil {
+		if err := validate(); err != nil {
+			return err
+		}
+	}
+	currentTip, err := remoteBranchTip(directory, publishBranch)
+	if err != nil {
+		return fmt.Errorf("re-read published tip before final push: %w", err)
+	}
+	if currentTip != expectedPreviousTip {
+		return fmt.Errorf("published tip changed from %q to %q while staging; refusing to overwrite newer work", expectedPreviousTip, currentTip)
+	}
+	command := exec.Command("git", "push", "--force-with-lease=refs/heads/"+publishBranch+":"+expectedPreviousTip,
+		"origin", "HEAD:refs/heads/"+publishBranch)
+	command.Dir = directory
+	command.Stdout = os.Stdout
+	command.Stderr = os.Stderr
+	if err := command.Run(); err != nil {
+		return fmt.Errorf("atomic update of %s failed: %w", publishBranch, err)
+	}
+	return nil
 }
 
 func formatPseudoVersion(commitTime time.Time, commitHash string) string {
@@ -891,6 +990,31 @@ func targetsFromGitPaths(output string) []string {
 	}
 	sort.Strings(targets)
 	return targets
+}
+
+// validateNativeRefreshEvidence confirms that every target changed its actual
+// native payload, not only Go metadata such as go.mod or version constants.
+// Packaging can regenerate go.mod with a different root version even when an
+// old binary was accidentally supplied; that is not a refreshed AAR/library.
+func validateNativeRefreshEvidence(directory, previousRef string) error {
+	for _, target := range controlledPublishTargets {
+		nativePath, ok := controlledNativeFiles[target]
+		if !ok {
+			return fmt.Errorf("no native payload rule for controlled target %s", target)
+		}
+		command := exec.Command("git", "diff", "--cached", "--quiet", "--no-renames", previousRef, "--", nativePath)
+		command.Dir = directory
+		err := command.Run()
+		if err == nil {
+			return fmt.Errorf("target %s native payload %s is byte-identical to %s; metadata-only changes are not a refreshed artifact",
+				target, nativePath, previousRef)
+		}
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok || exitErr.ExitCode() != 1 {
+			return fmt.Errorf("cannot compare native payload %s with %s: %v", nativePath, previousRef, err)
+		}
+	}
+	return nil
 }
 
 func fixLibSubmoduleVersions(libDirectory string, targets []string, version string) {
