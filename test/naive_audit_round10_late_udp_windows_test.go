@@ -31,6 +31,10 @@ type auditLateUDPSuccessDialer struct {
 	onClose chan struct{}
 	once    sync.Once
 
+	// Optional gate set by the test after Shutdown returned; when non-nil the
+	// on_close callback blocks here to prove it cannot block shutdown/destroy.
+	onCloseRelease chan struct{}
+
 	handle     atomic.Uintptr
 	closeCount atomic.Int32
 }
@@ -50,6 +54,9 @@ func (d *auditLateUDPSuccessDialer) Dial(address string, port uint16) (int, stri
 	onClose := func() {
 		if d.closeCount.Add(1) == 1 {
 			close(d.onClose)
+		}
+		if d.onCloseRelease != nil {
+			<-d.onCloseRelease
 		}
 	}
 	return int(handle), "127.0.0.1", 0, onClose
@@ -127,7 +134,14 @@ func TestNaiveAuditRound10LateUDPSuccessClosedAndNotified(t *testing.T) {
 		t.Log("AUDIT11 UDP late: [diagnostic mode] old DLL blocked as expected; continuing to validate fd/on_close mechanics")
 	}
 
+	var releaseOnClose func()
 	if !released {
+		dialer.onCloseRelease = make(chan struct{})
+		var onCloseReleaseOnce sync.Once
+		releaseOnClose = func() {
+			onCloseReleaseOnce.Do(func() { close(dialer.onCloseRelease) })
+		}
+		defer releaseOnClose()
 		close(dialer.release)
 	}
 	select {
@@ -167,7 +181,34 @@ func TestNaiveAuditRound10LateUDPSuccessClosedAndNotified(t *testing.T) {
 		engine.Destroy()
 		t.Fatal("AUDIT11 UDP late: old UDP dialer call did not exit")
 	}
-	engine.Destroy()
+	if releaseOnClose != nil {
+		// on_close was posted asynchronously and is currently blocked. Destroy
+		// (ordinary engine teardown) must still return promptly; the blocked
+		// notification must not hold the network/engine shutdown path.
+		destroyDone := make(chan struct{})
+		destroyStart := time.Now()
+		go func() {
+			engine.Destroy()
+			close(destroyDone)
+		}()
+		select {
+		case <-destroyDone:
+			t.Logf("AUDIT11 UDP late: Destroy returned in %v while on_close is blocked",
+				time.Since(destroyStart))
+		case <-time.After(1500 * time.Millisecond):
+			releaseOnClose()
+			<-destroyDone
+			t.Fatal("AUDIT11 UDP late: Destroy stayed blocked on a blocking on_close callback")
+		}
+		releaseOnClose()
+		time.Sleep(50 * time.Millisecond)
+		if got := dialer.closeCount.Load(); got != 1 {
+			t.Fatalf("AUDIT11 UDP late: on_close count after unblock=%d, want 1", got)
+		}
+		t.Log("AUDIT11 UDP late: blocked on_close was invoked exactly once")
+	} else {
+		engine.Destroy()
+	}
 
 	// Second engine basic usability after the old engine was destroyed while
 	// its UDP worker was blocked and later completed successfully.

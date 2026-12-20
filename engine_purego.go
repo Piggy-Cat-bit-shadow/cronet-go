@@ -19,6 +19,7 @@ var (
 	dialerCallback      uintptr
 	udpDialerCallback   uintptr
 	socketCloseCallback uintptr
+	dialerIdleCallback  uintptr
 )
 
 func init() {
@@ -59,6 +60,12 @@ func init() {
 	})
 	socketCloseCallback = purego.NewCallback(func(socketID uint64) uintptr {
 		notifySocketClose(socketID)
+		return 0
+	})
+	// Switches the native factory to the bounded-teardown contract. The Go
+	// maps are already retired by token before native Destroy, so this callback
+	// only acknowledges that no dialer callback can run any more.
+	dialerIdleCallback = purego.NewCallback(func(context uintptr) uintptr {
 		return 0
 	})
 }
@@ -220,6 +227,7 @@ func (e Engine) SetDialer(dialer Dialer) {
 	dialerMap[context] = dialer
 	dialerAccess.Unlock()
 	cronet.EngineSetDialer(e.ptr, dialerCallback, context)
+	cronet.EngineSetDialerIdleCallback(e.ptr, dialerIdleCallback, context)
 }
 
 // SetUDPDialer sets a custom dialer for UDP sockets.
@@ -242,4 +250,5 @@ func (e Engine) SetUDPDialer(dialer UDPDialer) {
 	udpDialerMap[context] = dialer
 	udpDialerAccess.Unlock()
 	cronet.EngineSetUdpDialer(e.ptr, udpDialerCallback, context, socketCloseCallback)
+	cronet.EngineSetDialerIdleCallback(e.ptr, dialerIdleCallback, context)
 }

@@ -148,6 +148,7 @@ type NaiveClient struct {
 	lifecycleMu               sync.RWMutex
 	activeConnections         sync.WaitGroup
 	proxyWaitGroup            sync.WaitGroup
+	relayMu                   sync.Mutex
 	proxyCancel               context.CancelFunc
 	testHooks                 *naiveClientTestHooks
 }
@@ -427,15 +428,19 @@ func (c *NaiveClient) Start() (err error) {
 			}
 		}
 
+		if !c.beginProxyRelay() {
+			conn.Close()
+			return toNetError(net.ErrClosed).Code()
+		}
 		c.logger.DebugContext(c.ctx, "relaying TCP connection to ", destination)
 		fd, pipeConn, err := createSocketPair()
 		if err != nil {
+			c.proxyWaitGroup.Done()
 			c.logger.ErrorContext(c.ctx, "socket pair failed: ", err)
 			conn.Close()
 			return NetErrorConnectionFailed.Code()
 		}
 
-		c.proxyWaitGroup.Add(1)
 		go func() {
 			defer c.proxyWaitGroup.Done()
 			bufio.CopyConn(proxyContext, conn, pipeConn)
@@ -506,9 +511,14 @@ func (c *NaiveClient) Start() (err error) {
 			}
 		}
 
+		if !c.beginProxyRelay() {
+			conn.Close()
+			return toNetError(net.ErrClosed).Code(), "", 0, nil
+		}
 		c.logger.DebugContext(c.ctx, "relaying UDP connection to ", destination)
 		fd, pipeConn, err := createPacketSocketPair(c.testForceUDPLoopback)
 		if err != nil {
+			c.proxyWaitGroup.Done()
 			c.logger.ErrorContext(c.ctx, "socket pair failed: ", err)
 			conn.Close()
 			return NetErrorConnectionFailed.Code(), "", 0, nil
@@ -519,7 +529,6 @@ func (c *NaiveClient) Start() (err error) {
 		pipePacketConn := bufio.NewUnbindPacketConnWithAddr(pipeConn.(net.Conn), remoteAddress)
 
 		relayContext, relayCancel := context.WithCancel(proxyContext)
-		c.proxyWaitGroup.Add(1)
 		go func() {
 			defer c.proxyWaitGroup.Done()
 			defer relayCancel()
@@ -899,6 +908,14 @@ func (c *NaiveClient) doClose() error {
 	for _, engine := range c.engines {
 		engine.CloseAllConnections()
 	}
+	// Close has already stored clientStateClosing. Barrier against any dialer
+	// that read Running just before that store and is about to register a relay:
+	// after relayMu is released no further proxyWaitGroup.Add can happen
+	// (beginProxyRelay rechecks the state under relayMu). relayMu is NOT held
+	// across Wait/native Shutdown, so a blocking native callback can never wait
+	// on a lock owned by the shutdown thread.
+	c.relayMu.Lock()
+	c.relayMu.Unlock()
 	c.proxyWaitGroup.Wait()
 	c.activeConnections.Wait()
 	for _, engine := range c.engines {
@@ -908,6 +925,27 @@ func (c *NaiveClient) doClose() error {
 	c.state.Store(uint32(clientStateClosed))
 	c.signalLifecycleDone()
 	return nil
+}
+
+// beginProxyRelay admits a Go-level relay goroutine into the close protocol.
+// It must be called after a dialer returns a connection but before registering
+// that connection in proxyWaitGroup. Close stores clientStateClosing before
+// doClose takes the relayMu barrier; beginProxyRelay rechecks the state under
+// relayMu before Add, so every Add either happens before the barrier (and is
+// waited for) or is rejected. No proxyWaitGroup.Add may happen outside this
+// admission check. Do not use lifecycleMu here: legacy native shutdown can
+// block waiting for a dialer callback while holding lifecycleMu.
+func (c *NaiveClient) beginProxyRelay() bool {
+	if clientState(c.state.Load()) != clientStateRunning {
+		return false
+	}
+	c.relayMu.Lock()
+	defer c.relayMu.Unlock()
+	if clientState(c.state.Load()) != clientStateRunning {
+		return false
+	}
+	c.proxyWaitGroup.Add(1)
+	return true
 }
 
 func (c *NaiveClient) getECHConfigList() []byte {

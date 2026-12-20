@@ -81,6 +81,16 @@ func EngineSetUdpDialer(engine, dialer, context, onClose uintptr) {
 	cronetEngineSetUdpDialer(engine, dialer, context, onClose)
 }
 
+// EngineSetDialerIdleCallback is optional for compatibility with older native
+// libraries: the loader leaves the pointer nil when the symbol is absent.
+func EngineSetDialerIdleCallback(engine, callback, context uintptr) bool {
+	if cronetEngineSetDialerIdleCallback == nil {
+		return false
+	}
+	cronetEngineSetDialerIdleCallback(engine, callback, context)
+	return true
+}
+
 func EngineGetStreamEngine(engine uintptr) uintptr {
 	return cronetEngineGetStreamEngine(engine)
 }

@@ -10,6 +10,7 @@ package cronet
 // extern CRONET_EXPORT intptr_t cronetDialerCallback(void* context, char* address, uint16_t port);
 // extern CRONET_EXPORT intptr_t cronetUdpDialerCallback(void* context, char* address, uint16_t port, char* out_local_address, uint16_t* out_local_port, uint64_t* out_socket_id);
 // extern CRONET_EXPORT void cronetSocketCloseCallback(uint64_t socket_id);
+// extern CRONET_EXPORT void cronetDialerIdleCallback(void* context);
 import "C"
 
 import (
@@ -64,6 +65,9 @@ func cronetUdpDialerCallback(context unsafe.Pointer, address *C.char, port C.uin
 func cronetSocketCloseCallback(socketID C.uint64_t) {
 	notifySocketClose(uint64(socketID))
 }
+
+//export cronetDialerIdleCallback
+func cronetDialerIdleCallback(context unsafe.Pointer) {}
 
 func NewEngine() Engine {
 	return Engine{uintptr(unsafe.Pointer(C.Cronet_Engine_Create()))}
@@ -231,6 +235,11 @@ func (e Engine) SetDialer(dialer Dialer) {
 		(*[0]byte)(C.cronetDialerCallback),
 		unsafe.Pointer(context),
 	)
+	C.Cronet_Engine_SetDialerIdleCallback(
+		C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)),
+		(*[0]byte)(C.cronetDialerIdleCallback),
+		unsafe.Pointer(context),
+	)
 }
 
 // SetUDPDialer sets a custom dialer for UDP sockets.
@@ -257,5 +266,10 @@ func (e Engine) SetUDPDialer(dialer UDPDialer) {
 		(*[0]byte)(C.cronetUdpDialerCallback),
 		unsafe.Pointer(context),
 		(*[0]byte)(C.cronetSocketCloseCallback),
+	)
+	C.Cronet_Engine_SetDialerIdleCallback(
+		C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)),
+		(*[0]byte)(C.cronetDialerIdleCallback),
+		unsafe.Pointer(context),
 	)
 }
