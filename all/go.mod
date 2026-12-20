@@ -3,15 +3,15 @@ module github.com/sagernet/cronet-go/all
 go 1.25.0
 
 require (
-	github.com/sagernet/cronet-go v0.0.1-143.0.7499.109-2.0.20261218101850-c5cd0eeab427
+	github.com/sagernet/cronet-go v0.0.1-143.0.7499.109-2.0.20261220070552-eb06bef712f7
 	github.com/sagernet/cronet-go/lib/android_386 v0.0.0-20261210181843-05d39c3f300a
-	github.com/sagernet/cronet-go/lib/android_amd64 v0.0.0-20261218101850-c5cd0eeab427
+	github.com/sagernet/cronet-go/lib/android_amd64 v0.0.0-20261220070552-eb06bef712f7
 	github.com/sagernet/cronet-go/lib/android_arm v0.0.0-20261210181843-05d39c3f300a
-	github.com/sagernet/cronet-go/lib/android_arm64 v0.0.0-20261218101850-c5cd0eeab427
+	github.com/sagernet/cronet-go/lib/android_arm64 v0.0.0-20261220070552-eb06bef712f7
 	github.com/sagernet/cronet-go/lib/darwin_amd64 v0.0.0-20261210181843-05d39c3f300a
-	github.com/sagernet/cronet-go/lib/darwin_arm64 v0.0.0-20261218101850-c5cd0eeab427
+	github.com/sagernet/cronet-go/lib/darwin_arm64 v0.0.0-20261220070552-eb06bef712f7
 	github.com/sagernet/cronet-go/lib/ios_amd64_simulator v0.0.0-20261210181843-05d39c3f300a
-	github.com/sagernet/cronet-go/lib/ios_arm64 v0.0.0-20261218101850-c5cd0eeab427
+	github.com/sagernet/cronet-go/lib/ios_arm64 v0.0.0-20261220070552-eb06bef712f7
 	github.com/sagernet/cronet-go/lib/ios_arm64_simulator v0.0.0-20261210181843-05d39c3f300a
 	github.com/sagernet/cronet-go/lib/linux_386 v0.0.0-20261210181843-05d39c3f300a
 	github.com/sagernet/cronet-go/lib/linux_386_musl v0.0.0-20261210181843-05d39c3f300a
@@ -31,7 +31,7 @@ require (
 	github.com/sagernet/cronet-go/lib/tvos_amd64_simulator v0.0.0-20261210181843-05d39c3f300a
 	github.com/sagernet/cronet-go/lib/tvos_arm64 v0.0.0-20261210181843-05d39c3f300a
 	github.com/sagernet/cronet-go/lib/tvos_arm64_simulator v0.0.0-20261210181843-05d39c3f300a
-	github.com/sagernet/cronet-go/lib/windows_amd64 v0.0.0-20261218101850-c5cd0eeab427
+	github.com/sagernet/cronet-go/lib/windows_amd64 v0.0.0-20261220070552-eb06bef712f7
 	github.com/sagernet/cronet-go/lib/windows_arm64 v0.0.0-20261210181843-05d39c3f300a
 )
 
