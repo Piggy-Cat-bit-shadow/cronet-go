@@ -44,12 +44,11 @@ func init() {
 //export cronetURLRequestStatusListenerOnStatus
 func cronetURLRequestStatusListenerOnStatus(self C.Cronet_UrlRequestStatusListenerPtr, status C.Cronet_UrlRequestStatusListener_Status) {
 	ptr := uintptr(unsafe.Pointer(self))
-	urlRequestStatusListenerAccess.Lock()
+	urlRequestStatusListenerAccess.RLock()
 	listener := urlRequestStatusListenerMap[ptr]
-	delete(urlRequestStatusListenerMap, ptr)
-	urlRequestStatusListenerAccess.Unlock()
+	urlRequestStatusListenerAccess.RUnlock()
 	if listener == nil {
-		return // Race with Destroy() or already invoked - silently return
+		return // Destroyed listener - silently ignore.
 	}
 	listener(URLRequestStatusListener{ptr}, URLRequestStatusListenerStatus(status))
 }

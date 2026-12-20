@@ -9,10 +9,13 @@ import "C"
 import "unsafe"
 
 func NewURLRequest() URLRequest {
-	return URLRequest{uintptr(unsafe.Pointer(C.Cronet_UrlRequest_Create()))}
+	ptr := uintptr(unsafe.Pointer(C.Cronet_UrlRequest_Create()))
+	registerURLRequest(ptr)
+	return URLRequest{ptr}
 }
 
 func (r URLRequest) Destroy() {
+	unregisterURLRequest(r.ptr)
 	C.Cronet_UrlRequest_Destroy(C.Cronet_UrlRequestPtr(unsafe.Pointer(r.ptr)))
 	urlRequestHandlerAccess.Lock()
 	delete(urlRequestHandlerMap, r.ptr)
@@ -31,22 +34,42 @@ func (r URLRequest) Destroy() {
 // @param callback Callback that gets invoked on different events.
 // @param executor Executor on which all callbacks will be invoked.
 func (r URLRequest) InitWithParams(engine Engine, url string, params URLRequestParams, callback URLRequestCallback, executor Executor) Result {
+	if urlRequestWasUsed(r.ptr) {
+		return ResultIllegalStateRequestAlreadyInitialized
+	}
 	cURL := C.CString(url)
 	defer C.free(unsafe.Pointer(cURL))
 
-	return Result(C.Cronet_UrlRequest_InitWithParams(C.Cronet_UrlRequestPtr(unsafe.Pointer(r.ptr)), C.Cronet_EnginePtr(unsafe.Pointer(engine.ptr)), cURL, C.Cronet_UrlRequestParamsPtr(unsafe.Pointer(params.ptr)), C.Cronet_UrlRequestCallbackPtr(unsafe.Pointer(callback.ptr)), C.Cronet_ExecutorPtr(unsafe.Pointer(executor.ptr))))
+	result := Result(C.Cronet_UrlRequest_InitWithParams(C.Cronet_UrlRequestPtr(unsafe.Pointer(r.ptr)), C.Cronet_EnginePtr(unsafe.Pointer(engine.ptr)), cURL, C.Cronet_UrlRequestParamsPtr(unsafe.Pointer(params.ptr)), C.Cronet_UrlRequestCallbackPtr(unsafe.Pointer(callback.ptr)), C.Cronet_ExecutorPtr(unsafe.Pointer(executor.ptr))))
+	if result == ResultSuccess {
+		markURLRequestUsed(r.ptr)
+	}
+	return result
 }
 
 // Start starts the request, all callbacks go to URLRequestCallbackHandler. May only be called
 // once. May not be called if Cancel() has been called.
 func (r URLRequest) Start() Result {
-	return Result(C.Cronet_UrlRequest_Start(C.Cronet_UrlRequestPtr(unsafe.Pointer(r.ptr))))
+	// Cronet_UrlRequestImpl::Start dereferences engine_ before checking
+	// request_, so an uninitialized request crashes the native library even
+	// when enableCheckResult is false. Mirror the documented result here.
+	if !urlRequestWasUsed(r.ptr) {
+		return ResultIllegalStateRequestNotInitialized
+	}
+	result := Result(C.Cronet_UrlRequest_Start(C.Cronet_UrlRequestPtr(unsafe.Pointer(r.ptr))))
+	if result == ResultSuccess {
+		markURLRequestUsed(r.ptr)
+	}
+	return result
 }
 
 // FollowRedirect
 // Follows a pending redirect. Must only be called at most once for each
 // invocation of URLRequestCallbackHandler.OnRedirectReceived().
 func (r URLRequest) FollowRedirect() Result {
+	if !urlRequestWasUsed(r.ptr) {
+		return ResultIllegalStateUnexpectedRedirect
+	}
 	return Result(C.Cronet_UrlRequest_FollowRedirect(C.Cronet_UrlRequestPtr(unsafe.Pointer(r.ptr))))
 }
 
@@ -68,6 +91,9 @@ func (r URLRequest) FollowRedirect() Result {
 //	modify buffer's position, limit, or data between its position and
 //	limit until the request calls back into the URLRequestCallbackHandler.
 func (r URLRequest) Read(buffer Buffer) Result {
+	if !urlRequestWasUsed(r.ptr) {
+		return ResultIllegalStateUnexpectedRead
+	}
 	return Result(C.Cronet_UrlRequest_Read(C.Cronet_UrlRequestPtr(unsafe.Pointer(r.ptr)), C.Cronet_BufferPtr(unsafe.Pointer(buffer.ptr))))
 }
 
@@ -101,6 +127,11 @@ func (r URLRequest) IsDone() bool {
 //	back on the Executor passed in when the request was
 //	created.
 func (r URLRequest) GetStatus(listener URLRequestStatusListener) {
+	// There is no executor to deliver a callback to before a successful
+	// InitWithParams; calling native here dereferences executor_ (nil).
+	if !urlRequestWasUsed(r.ptr) {
+		return
+	}
 	C.Cronet_UrlRequest_GetStatus(C.Cronet_UrlRequestPtr(unsafe.Pointer(r.ptr)), C.Cronet_UrlRequestStatusListenerPtr(unsafe.Pointer(listener.ptr)))
 }
 

@@ -59,14 +59,19 @@ func (p UploadDataProvider) Destroy() {
 	C.Cronet_UploadDataProvider_Destroy(C.Cronet_UploadDataProviderPtr(unsafe.Pointer(p.ptr)))
 }
 
-func instanceOfUploadDataProvider(self C.Cronet_UploadDataProviderPtr) UploadDataProviderHandler {
+func lookupUploadDataProvider(self C.Cronet_UploadDataProviderPtr) (*uploadDataProviderEntry, UploadDataProviderHandler) {
 	uploadDataAccess.RLock()
 	defer uploadDataAccess.RUnlock()
 	entry := uploadDataProviderMap[uintptr(unsafe.Pointer(self))]
 	if entry == nil || entry.destroyed.Load() {
-		return nil
+		return nil, nil
 	}
-	return entry.handler
+	return entry, entry.handler
+}
+
+func instanceOfUploadDataProvider(self C.Cronet_UploadDataProviderPtr) UploadDataProviderHandler {
+	_, handler := lookupUploadDataProvider(self)
+	return handler
 }
 
 //export cronetUploadDataProviderGetLength
@@ -99,16 +104,12 @@ func cronetUploadDataProviderRewind(self C.Cronet_UploadDataProviderPtr, sink C.
 //export cronetUploadDataProviderClose
 func cronetUploadDataProviderClose(self C.Cronet_UploadDataProviderPtr) {
 	ptr := uintptr(unsafe.Pointer(self))
-	uploadDataAccess.RLock()
-	entry := uploadDataProviderMap[ptr]
-	uploadDataAccess.RUnlock()
-	if entry == nil || entry.destroyed.Load() {
+	entry, handler := lookupUploadDataProvider(self)
+	if handler == nil {
 		return // Post-destroy callback, silently ignore
 	}
-	entry.handler.Close(UploadDataProvider{ptr})
-	// Close is terminal. Only drop the entry we actually dispatched: the
-	// handler may have destroyed the provider and allocated a replacement
-	// that reuses the same native address.
+	handler.Close(UploadDataProvider{ptr})
+	// Close is terminal callback - safe to cleanup
 	uploadDataAccess.Lock()
 	if uploadDataProviderMap[ptr] == entry {
 		delete(uploadDataProviderMap, ptr)

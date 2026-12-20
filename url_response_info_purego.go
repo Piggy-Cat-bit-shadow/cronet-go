@@ -2,9 +2,7 @@
 
 package cronet
 
-import (
-	"github.com/sagernet/cronet-go/internal/cronet"
-)
+import "github.com/sagernet/cronet-go/internal/cronet"
 
 func NewURLResponseInfo() URLResponseInfo {
 	return URLResponseInfo{cronet.UrlResponseInfoCreate()}

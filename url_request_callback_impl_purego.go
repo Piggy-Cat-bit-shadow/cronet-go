@@ -39,22 +39,19 @@ func init() {
 	urlRequestCallbackOnCanceled = purego.NewCallback(onCanceledCallback)
 }
 
-func urlRequestCallbackEntryFor(self uintptr) *urlRequestCallbackEntry {
+func lookupURLRequestCallback(self uintptr) (*urlRequestCallbackEntry, URLRequestCallbackHandler) {
 	urlRequestCallbackAccess.RLock()
+	defer urlRequestCallbackAccess.RUnlock()
 	entry := urlRequestCallbackMap[self]
-	urlRequestCallbackAccess.RUnlock()
 	if entry == nil || entry.destroyed.Load() {
-		return nil
+		return nil, nil
 	}
-	return entry
+	return entry, entry.handler
 }
 
 func instanceOfURLRequestCallback(self uintptr) URLRequestCallbackHandler {
-	entry := urlRequestCallbackEntryFor(self)
-	if entry == nil {
-		return nil
-	}
-	return entry.handler
+	_, handler := lookupURLRequestCallback(self)
+	return handler
 }
 
 func onRedirectReceivedCallback(self, request, info, newLocationUrl uintptr) uintptr {
@@ -100,11 +97,11 @@ func onReadCompletedCallback(self, request, info, buffer uintptr, bytesRead uint
 }
 
 func onSucceededCallback(self, request, info uintptr) uintptr {
-	entry := urlRequestCallbackEntryFor(self)
-	if entry == nil {
+	entry, handler := lookupURLRequestCallback(self)
+	if handler == nil {
 		return 0 // Post-destroy callback, silently ignore
 	}
-	entry.handler.OnSucceeded(
+	handler.OnSucceeded(
 		URLRequestCallback{self},
 		URLRequest{request},
 		URLResponseInfo{info},
@@ -115,11 +112,11 @@ func onSucceededCallback(self, request, info uintptr) uintptr {
 }
 
 func onFailedCallback(self, request, info, err uintptr) uintptr {
-	entry := urlRequestCallbackEntryFor(self)
-	if entry == nil {
+	entry, handler := lookupURLRequestCallback(self)
+	if handler == nil {
 		return 0 // Post-destroy callback, silently ignore
 	}
-	entry.handler.OnFailed(
+	handler.OnFailed(
 		URLRequestCallback{self},
 		URLRequest{request},
 		URLResponseInfo{info},
@@ -131,11 +128,11 @@ func onFailedCallback(self, request, info, err uintptr) uintptr {
 }
 
 func onCanceledCallback(self, request, info uintptr) uintptr {
-	entry := urlRequestCallbackEntryFor(self)
-	if entry == nil {
+	entry, handler := lookupURLRequestCallback(self)
+	if handler == nil {
 		return 0 // Post-destroy callback, silently ignore
 	}
-	entry.handler.OnCanceled(
+	handler.OnCanceled(
 		URLRequestCallback{self},
 		URLRequest{request},
 		URLResponseInfo{info},
@@ -145,10 +142,6 @@ func onCanceledCallback(self, request, info uintptr) uintptr {
 	return 0
 }
 
-// cleanupURLRequestCallback removes only the entry that actually handled the
-// terminal callback. A handler is allowed to destroy its callback and allocate
-// a new one; the native allocator can hand out the same address again, so an
-// unconditional delete would remove the new callback's registration.
 func cleanupURLRequestCallback(ptr uintptr, entry *urlRequestCallbackEntry) {
 	urlRequestCallbackAccess.Lock()
 	if urlRequestCallbackMap[ptr] == entry {

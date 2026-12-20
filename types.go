@@ -38,6 +38,10 @@ type Runnable struct {
 // URLRequest controls an HTTP request (GET, PUT, POST etc).
 // Initialized by InitWithParams().
 // Note: All methods must be called on the Executor passed to InitWithParams().
+// A URLRequest is single-use: after a terminal callback, destroy it; calling
+// InitWithParams again returns ResultIllegalStateRequestAlreadyInitialized.
+// Calls to Start, FollowRedirect, Read or GetStatus before a successful
+// InitWithParams are rejected without entering native code.
 type URLRequest struct {
 	ptr uintptr
 }
