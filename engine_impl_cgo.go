@@ -54,6 +54,9 @@ func NewEngineWith(handler EngineHandler) Engine {
 var (
 	engineHandlerAccess sync.RWMutex
 	engineHandlerMap    map[uintptr]EngineHandler
+	// afterEngineNativeDestroyForTesting is a cgo-only deterministic seam for
+	// the native-address reuse window. Production leaves it nil.
+	afterEngineNativeDestroyForTesting func(Engine)
 )
 
 func init() {

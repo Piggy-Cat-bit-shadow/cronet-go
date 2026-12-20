@@ -152,10 +152,16 @@ func (e Engine) Destroy() {
 	// can be reused by a new Engine. Never clean up pointer-keyed state after
 	// EngineDestroy: another engine may already own that address.
 	unregisterEngineDialers(e.ptr)
-	C.Cronet_Engine_Destroy(C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)))
+	// Mock handlers are also keyed by the reusable native Engine address.
+	// Retire this generation before releasing the address so a reused address
+	// cannot have its newly registered mock handler deleted by this Destroy.
 	engineHandlerAccess.Lock()
 	delete(engineHandlerMap, e.ptr)
 	engineHandlerAccess.Unlock()
+	C.Cronet_Engine_Destroy(C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)))
+	if afterEngineNativeDestroyForTesting != nil {
+		afterEngineNativeDestroyForTesting(e)
+	}
 	if token != 0 && !idleRegistered {
 		// Old native library (no idle setter): its legacy Destroy waited for
 		// every dialer callback, so no callback can use the context cell now.

@@ -80,6 +80,15 @@ func TestAuditLegacyUDPOnCloseSettlesBeforeShutdownReturns(t *testing.T) {
 	if handle.Load() != 0 {
 		t.Log("unexpected pre-created handle")
 	}
+	// Retire the CONNECT stream through its normal cancellation path while the
+	// Engine is still alive. The legacy Shutdown below is only about waiting
+	// for the blocked UDP dialer/on_close worker, not about owning active
+	// streams. Waiting for Done here also lets the Go callback registration be
+	// released by the real terminal callback instead of editing the registry.
+	if err := conn.Close(); err != nil {
+		engine.Destroy()
+		t.Fatalf("closing CONNECT connection while Engine is alive: %v", err)
+	}
 
 	shutdownDone := make(chan Result, 1)
 	go func() { shutdownDone <- engine.Shutdown() }()
@@ -125,17 +134,12 @@ func TestAuditLegacyUDPOnCloseSettlesBeforeShutdownReturns(t *testing.T) {
 	case <-exited:
 	default:
 	}
-	engine.Destroy()
-	// This test deliberately shuts the Engine down while its CONNECT stream is
-	// still starting and never receives a terminal BidirectionalConn callback,
-	// so the Go stream registration is not retired by the normal terminal path.
-	// Remove only this test-owned entry before returning; otherwise later
-	// package-level registry-isolation tests inherit it. No production map or
-	// lifecycle behavior is changed.
-	if stream, ok := conn.stream.(BidirectionalStream); ok {
-		bidirectionalStreamAccess.Lock()
-		delete(bidirectionalStreamMap, stream.ptr)
-		bidirectionalStreamAccess.Unlock()
+	select {
+	case <-conn.Done():
+	case <-time.After(5 * time.Second):
+		engine.Destroy()
+		t.Fatal("CONNECT connection did not retire through its normal terminal callback")
 	}
+	engine.Destroy()
 	t.Log("AUDIT11 legacy: UDP on_close settled before legacy Shutdown returned")
 }
