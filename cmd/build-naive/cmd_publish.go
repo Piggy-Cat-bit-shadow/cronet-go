@@ -174,7 +174,7 @@ func publish() {
 
 	// The manifest names five artifacts, but only files that truly differ from
 	// the previous published tree are refreshed. Refuse any drift before a push.
-	refreshedTargets := changedLibraryTargets(temporaryDirectory)
+	refreshedTargets := changedLibraryTargetsFrom(temporaryDirectory, previousRef)
 	if err := validateRefreshedTargets(requestedTargets, refreshedTargets); err != nil {
 		log.Fatalf("refusing publish: %v", err)
 	}
@@ -849,6 +849,20 @@ func assertSelectedVersion(directory string, environment []string, modulePath, e
 // native libraries this publish actually refreshes.
 func changedLibraryTargets(directory string) []string {
 	output := runCommandOutput(directory, "git", "status", "--porcelain")
+	return targetsFromGitPaths(output)
+}
+
+// changedLibraryTargetsFrom reports lib targets whose staged content differs
+// from the previously published tree, not from main's checked-in lib/ mixture.
+// The temporary publish worktree deliberately restores lib/ from previousRef,
+// so comparing with git status against HEAD would count every carried-over
+// target as refreshed and reject every valid controlled publish.
+func changedLibraryTargetsFrom(directory, previousRef string) []string {
+	output := runCommandOutput(directory, "git", "diff", "--cached", "--name-only", "--no-renames", previousRef, "--", "lib")
+	return targetsFromGitPaths(output)
+}
+
+func targetsFromGitPaths(output string) []string {
 	seen := make(map[string]bool)
 	var targets []string
 	for _, line := range strings.Split(output, "\n") {

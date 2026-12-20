@@ -4,9 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -143,6 +145,118 @@ func TestChangedLibraryTargets(t *testing.T) {
 	if got, want := strings.Join(targets, " "), "darwin_arm64 linux_amd64"; got != want {
 		t.Errorf("changedLibraryTargets() = %q, want %q", got, want)
 	}
+}
+
+// setupPreviousRefRestoreFixture reproduces the real shape of the controlled
+// publish: main's checked-in lib/ carries a mixed generation, origin/go is a
+// whole different 29-target generation, and publish first restores lib/all/
+// include from previousRef before copying the five fresh artifacts.
+func setupPreviousRefRestoreFixture(t *testing.T) string {
+	t.Helper()
+	directory := gitRepository(t, "")
+	for _, args := range [][]string{
+		{"git", "config", "user.name", "publish-gate-test"},
+		{"git", "config", "user.email", "publish-gate-test@example.invalid"},
+	} {
+		if err := runTestCommand(directory, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	allTargets := append([]string(nil), controlledPublishTargets...)
+	for index := 0; len(allTargets) < 29; index++ {
+		allTargets = append(allTargets, fmt.Sprintf("legacy_%02d", index))
+	}
+	writeTestFile(t, filepath.Join(directory, "all", "go.mod"), "module example/all\n")
+	writeTestFile(t, filepath.Join(directory, "include", "dummy.go"), "package include\n")
+	writeTestFile(t, filepath.Join(directory, "include_cgo.go"), "package cronet\n")
+	for _, target := range allTargets {
+		writeTestFile(t, filepath.Join(directory, "lib", target, "libcronet.a"), "go-old-generation-for-"+target)
+		writeTestFile(t, filepath.Join(directory, "lib", target, "go.mod"), "module example/lib/"+target+"\n")
+	}
+	if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestCommand(directory, "git", "commit", "-m", "old go generation"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestCommand(directory, "git", "branch", "go"); err != nil {
+		t.Fatal(err)
+	}
+	// The main-side checkout is a different generation for every one of the 29
+	// targets, exactly the condition that broke comparison against HEAD.
+	for _, target := range allTargets {
+		writeTestFile(t, filepath.Join(directory, "lib", target, "libcronet.a"), "candidate-main-mixture-for-"+target)
+		writeTestFile(t, filepath.Join(directory, "lib", target, "go.mod"), "module example/lib/"+target+"\n")
+	}
+	if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestCommand(directory, "git", "commit", "-m", "candidate main differs on all targets"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestCommand(directory, "git", "restore", "--source=go", "--staged", "--worktree", "--", "lib", "all", "include", "include_cgo.go"); err != nil {
+		t.Fatal(err)
+	}
+	return directory
+}
+
+func TestChangedLibraryTargetsFromPreviousRefAfterMultiGenerationRestore(t *testing.T) {
+	type targetCase struct {
+		name       string
+		copyFresh  func(target string) bool
+		extraFresh string
+		want       []string
+		shouldPass bool
+	}
+	cases := []targetCase{
+		{name: "normal complete fresh five", copyFresh: func(string) bool { return true }, want: controlledPublishTargets, shouldPass: true},
+		{name: "missing one target", copyFresh: func(target string) bool { return target != "ios_arm64" }, want: []string{"android_amd64", "android_arm64", "darwin_arm64", "windows_amd64"}},
+		{name: "extra target", copyFresh: func(string) bool { return true }, extraFresh: "legacy_00", want: []string{"android_amd64", "android_arm64", "darwin_arm64", "ios_arm64", "legacy_00", "windows_amd64"}},
+		{name: "one stale old-generation artifact", copyFresh: func(target string) bool { return target != "windows_amd64" }, want: []string{"android_amd64", "android_arm64", "darwin_arm64", "ios_arm64"}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			directory := setupPreviousRefRestoreFixture(t)
+			for _, target := range controlledPublishTargets {
+				if !testCase.copyFresh(target) {
+					continue
+				}
+				writeTestFile(t, filepath.Join(directory, "lib", target, "libcronet.a"), "fresh-artifact-for-"+target)
+			}
+			if testCase.extraFresh != "" {
+				writeTestFile(t, filepath.Join(directory, "lib", testCase.extraFresh, "libcronet.a"), "unexpected-fresh-artifact")
+			}
+			if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
+				t.Fatal(err)
+			}
+			// The old helper compares against HEAD and reports all 29 targets on
+			// the normal path. Keep that assertion as the red baseline for this
+			// regression's discriminating power.
+			if got := strings.Join(changedLibraryTargets(directory), ","); got != strings.Join(sortedAll29(), ",") {
+				t.Fatalf("control assumption: status-vs-HEAD reported %q, want all 29 targets", got)
+			}
+			actual := changedLibraryTargetsFrom(directory, "go")
+			if got, want := strings.Join(actual, ","), strings.Join(testCase.want, ","); got != want {
+				t.Fatalf("diff vs previousRef reported %q, want %q", got, want)
+			}
+			err := validateRefreshedTargets(controlledPublishTargets, actual)
+			if testCase.shouldPass && err != nil {
+				t.Fatalf("normal controlled publish must pass exact-five validation: %v", err)
+			}
+			if !testCase.shouldPass && err == nil {
+				t.Fatal("missing/extra/stale target difference must fail closed")
+			}
+		})
+	}
+}
+
+func sortedAll29() []string {
+	allTargets := append([]string(nil), controlledPublishTargets...)
+	for index := 0; len(allTargets) < 29; index++ {
+		allTargets = append(allTargets, fmt.Sprintf("legacy_%02d", index))
+	}
+	sort.Strings(allTargets)
+	return allTargets
 }
 
 func TestParsePublishTargets(t *testing.T) {
