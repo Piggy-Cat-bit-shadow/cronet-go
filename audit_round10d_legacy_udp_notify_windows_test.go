@@ -126,5 +126,16 @@ func TestAuditLegacyUDPOnCloseSettlesBeforeShutdownReturns(t *testing.T) {
 	default:
 	}
 	engine.Destroy()
+	// This test deliberately shuts the Engine down while its CONNECT stream is
+	// still starting and never receives a terminal BidirectionalConn callback,
+	// so the Go stream registration is not retired by the normal terminal path.
+	// Remove only this test-owned entry before returning; otherwise later
+	// package-level registry-isolation tests inherit it. No production map or
+	// lifecycle behavior is changed.
+	if stream, ok := conn.stream.(BidirectionalStream); ok {
+		bidirectionalStreamAccess.Lock()
+		delete(bidirectionalStreamMap, stream.ptr)
+		bidirectionalStreamAccess.Unlock()
+	}
 	t.Log("AUDIT11 legacy: UDP on_close settled before legacy Shutdown returned")
 }

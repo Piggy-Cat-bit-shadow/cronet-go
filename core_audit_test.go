@@ -393,13 +393,21 @@ func TestCoreEngineDialerMapsArePerEngine(t *testing.T) {
 	first.SetUDPDialer(udpDialer)
 	second.SetUDPDialer(udpDialer)
 
+	firstToken, firstTokenPresent := registeredDialerToken(first.ptr)
+	secondToken, secondTokenPresent := registeredDialerToken(second.ptr)
+	if !firstTokenPresent || !secondTokenPresent || firstToken == 0 || secondToken == 0 {
+		t.Fatal("dialer setter did not register a generation token for each Engine")
+	}
+	if firstToken == secondToken {
+		t.Fatalf("two Engines share one dialer generation token: %#x", firstToken)
+	}
 	dialerAccess.RLock()
-	_, firstDialerPresent := dialerMap[first.ptr]
-	_, secondDialerPresent := dialerMap[second.ptr]
+	_, firstDialerPresent := dialerMap[firstToken]
+	_, secondDialerPresent := dialerMap[secondToken]
 	dialerAccess.RUnlock()
 	udpDialerAccess.RLock()
-	_, firstUDPPresent := udpDialerMap[first.ptr]
-	_, secondUDPPresent := udpDialerMap[second.ptr]
+	_, firstUDPPresent := udpDialerMap[firstToken]
+	_, secondUDPPresent := udpDialerMap[secondToken]
 	udpDialerAccess.RUnlock()
 	if !firstDialerPresent || !secondDialerPresent || !firstUDPPresent || !secondUDPPresent {
 		t.Fatal("dialer registrations for two engines were not stored independently")
@@ -407,17 +415,23 @@ func TestCoreEngineDialerMapsArePerEngine(t *testing.T) {
 
 	second.Destroy()
 	dialerAccess.RLock()
-	_, firstDialerPresent = dialerMap[first.ptr]
-	_, secondDialerPresent = dialerMap[second.ptr]
+	_, firstDialerPresent = dialerMap[firstToken]
+	_, secondDialerPresent = dialerMap[secondToken]
 	dialerAccess.RUnlock()
 	udpDialerAccess.RLock()
-	_, firstUDPPresent = udpDialerMap[first.ptr]
-	_, secondUDPPresent = udpDialerMap[second.ptr]
+	_, firstUDPPresent = udpDialerMap[firstToken]
+	_, secondUDPPresent = udpDialerMap[secondToken]
 	udpDialerAccess.RUnlock()
 	if !firstDialerPresent || !firstUDPPresent {
 		t.Fatal("destroying the second engine removed the first engine's dialers")
 	}
 	if secondDialerPresent || secondUDPPresent {
 		t.Fatal("destroying the second engine did not remove its dialers")
+	}
+	if _, ok := registeredDialerToken(second.ptr); ok {
+		t.Fatal("destroying the second engine left its generation token registered")
+	}
+	if token, ok := registeredDialerToken(first.ptr); !ok || token != firstToken {
+		t.Fatalf("destroying the second engine changed the first engine's token: got (%#x,%v), want %#x", token, ok, firstToken)
 	}
 }
