@@ -247,8 +247,58 @@ func serveDNSPacketConn(ctx context.Context, conn net.PacketConn, resolver DNSRe
 	}
 }
 
+// readDNSStreamRequests reads frames until the peer closes, a framing error
+// occurs, or ctx ends. It runs beside the resolver so a peer closing an
+// abandoned TCP DNS connection is observed even while the resolver is blocked.
+func readDNSStreamRequests(ctx context.Context, conn net.Conn, requests chan<- *mDNS.Msg) error {
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+
+		var queryLength uint16
+		err := binary.Read(conn, binary.BigEndian, &queryLength)
+		if err != nil {
+			return err
+		}
+		if queryLength == 0 {
+			return nil
+		}
+		// Cap the declared length before allocating. A DNS message cannot
+		// legitimately exceed 65535 bytes on the wire; for a QUERY the real bound
+		// is lower, and matching the UDP path's ceiling also avoids an overlarge
+		// allocation based only on an untrusted prefix.
+		if int(queryLength) > maxDNSMessageSize {
+			return E.New("DNS message of ", queryLength, " bytes exceeds the ",
+				maxDNSMessageSize, "-byte limit")
+		}
+
+		query := make([]byte, int(queryLength))
+		if _, err = io.ReadFull(conn, query); err != nil {
+			return err
+		}
+
+		var request mDNS.Msg
+		if err = request.Unpack(query); err != nil {
+			// Malformed request: as on the UDP path, there is nothing reliable to
+			// answer, so drop it and keep the connection usable.
+			continue
+		}
+		select {
+		case requests <- &request:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 func serveDNSStreamConn(ctx context.Context, conn net.Conn, resolver DNSResolverFunc) error {
 	defer conn.Close()
+
+	// The resolver must observe the lifetime of THIS TCP DNS connection, not
+	// only the NaiveClient's proxyContext. The reader below cancels this derived
+	// context on peer EOF, protocol error, idle timeout, or parent cancellation.
+	// That is the TCP counterpart of the UDP path's onClose/dnsCancel.
+	connCtx, cancelConn := context.WithCancel(ctx)
+	defer cancelConn()
 
 	if ctx.Done() != nil {
 		done := make(chan struct{})
@@ -262,53 +312,42 @@ func serveDNSStreamConn(ctx context.Context, conn net.Conn, resolver DNSResolver
 		}()
 	}
 
+	requests := make(chan *mDNS.Msg)
+	readError := make(chan error, 1)
+	go func() {
+		err := readDNSStreamRequests(connCtx, conn, requests)
+		readError <- err
+		cancelConn()
+		close(requests)
+	}()
+
 	for {
-		conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-
-		var queryLength uint16
-		err := binary.Read(conn, binary.BigEndian, &queryLength)
-		if err != nil {
-			return err
+		var request *mDNS.Msg
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case next, ok := <-requests:
+			if !ok {
+				return <-readError
+			}
+			request = next
 		}
-		if queryLength == 0 {
-			return nil
-		}
-		// Cap the declared length before allocating.
-		//
-		// The prefix is 16 bits, so a peer can ask the bridge to reserve 65535 bytes
-		// per connection. More importantly, a length that the peer never follows
-		// with data leaves io.ReadFull blocked until the 15-second deadline, and the
-		// caller discards that error, so the failure is invisible. A DNS message
-		// cannot legitimately exceed 65535 bytes on the wire, but for a QUERY - which
-		// is all this loop carries - the real bound is far lower. Reject anything
-		// above the same ceiling the UDP path uses so the two paths agree on what a
-		// message can be.
-		if int(queryLength) > maxDNSMessageSize {
-			return E.New("DNS message of ", queryLength, " bytes exceeds the ",
-				maxDNSMessageSize, "-byte limit")
-		}
-
-		query := make([]byte, int(queryLength))
-		_, err = io.ReadFull(conn, query)
-		if err != nil {
+		// The reader may already have observed EOF and cancelled connCtx. Do
+		// not start or complete resolver work for an abandoned connection.
+		if err := connCtx.Err(); err != nil {
 			return err
 		}
 
-		var request mDNS.Msg
-		err = request.Unpack(query)
-		if err != nil {
-			// Malformed request: as on the UDP path, there is nothing reliable to
-			// answer, so drop it and keep the connection usable.
-			continue
+		response := resolver(connCtx, request)
+		if err := connCtx.Err(); err != nil {
+			return err
 		}
-
-		response := resolver(ctx, &request)
-		response = normalizeDNSResponse(&request, response)
+		response = normalizeDNSResponse(request, response)
 
 		packed, err := response.Pack()
 		if err != nil {
 			// Fail fast with SERVFAIL rather than leaving Chromium to time out.
-			if servfail, servfailErr := minimalSERVFAIL(&request, response.Rcode); servfailErr == nil {
+			if servfail, servfailErr := minimalSERVFAIL(request, response.Rcode); servfailErr == nil {
 				packed = servfail
 			} else {
 				continue

@@ -2,6 +2,7 @@ package cronet
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -19,6 +20,17 @@ type RoundTripper struct {
 
 	closeEngine   bool
 	closeExecutor bool
+	executorQueue *roundTripperExecutorQueue
+	testHooks     *roundTripperTestHooks
+}
+
+// roundTripperTestHooks are unexported deterministic failure seams. Production
+// RoundTripper leaves testHooks nil and calls the native methods directly.
+type roundTripperTestHooks struct {
+	initRequest  func(URLRequest, Engine, string, URLRequestParams, URLRequestCallback, Executor) Result
+	startRequest func(URLRequest) Result
+	readRequest  func(URLRequest, Buffer) Result
+	newBuffer    func([]byte) Buffer
 }
 
 // roundTripperExecutorQueue serializes callbacks for the executor owned by a
@@ -71,6 +83,40 @@ func (t *RoundTripper) close() {
 	}
 }
 
+func (t *RoundTripper) initRequest(request URLRequest, engine Engine, url string, params URLRequestParams, callback URLRequestCallback, executor Executor) Result {
+	if t.testHooks != nil && t.testHooks.initRequest != nil {
+		return t.testHooks.initRequest(request, engine, url, params, callback, executor)
+	}
+	return request.InitWithParams(engine, url, params, callback, executor)
+}
+
+func (t *RoundTripper) startRequest(request URLRequest) Result {
+	if t.testHooks != nil && t.testHooks.startRequest != nil {
+		return t.testHooks.startRequest(request)
+	}
+	return request.Start()
+}
+
+func (t *RoundTripper) readRequest(request URLRequest, buffer Buffer) Result {
+	if t.testHooks != nil && t.testHooks.readRequest != nil {
+		return t.testHooks.readRequest(request, buffer)
+	}
+	return request.Read(buffer)
+}
+
+func (t *RoundTripper) newReadBuffer(data []byte) Buffer {
+	if t.testHooks != nil && t.testHooks.newBuffer != nil {
+		return t.testHooks.newBuffer(data)
+	}
+	buffer := NewBuffer()
+	buffer.InitWithDataAndCallback(data, BufferCallback{})
+	return buffer
+}
+
+func roundTripperResultError(operation string, result Result) error {
+	return fmt.Errorf("cronet: URLRequest.%s returned result %d", operation, int(result))
+}
+
 func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
 	var emptyEngine Engine
 	if t.Engine == emptyEngine {
@@ -89,6 +135,7 @@ func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) 
 	if t.Executor == emptyExecutor {
 		queue := &roundTripperExecutorQueue{}
 		t.Executor = NewExecutor(queue.execute)
+		t.executorQueue = queue
 		t.closeExecutor = true
 		if !t.closeEngine {
 			runtime.SetFinalizer(t, (*RoundTripper).close)
@@ -110,8 +157,9 @@ func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) 
 			header.Destroy()
 		}
 	}
+	var uploadProvider UploadDataProvider
 	if request.Body != nil {
-		uploadProvider := NewUploadDataProvider(&bodyUploadProvider{request.Body, request.GetBody, request.ContentLength})
+		uploadProvider = NewUploadDataProvider(&bodyUploadProvider{request.Body, request.GetBody, request.ContentLength})
 		requestParams.SetUploadDataProvider(uploadProvider)
 		requestParams.SetUploadDataExecutor(t.Executor)
 	}
@@ -131,14 +179,37 @@ func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) 
 	}
 	responseHandler.response.Body = &responseHandler
 	responseHandler.wg.Add(1)
-	go responseHandler.monitorContext(request.Context())
 
 	callback := NewURLRequestCallback(&responseHandler)
 	urlRequest := NewURLRequest()
 	responseHandler.request = urlRequest
-	urlRequest.InitWithParams(t.Engine, request.URL.String(), requestParams, callback, t.Executor)
+	cleanupBeforeStart := func(resultErr error) (*http.Response, error) {
+		urlRequest.Destroy()
+		callback.Destroy()
+		if uploadProvider.ptr != 0 {
+			// Native request destruction of a never-started request does not
+			// invoke UploadDataProvider.Close; release both the provider stub
+			// and the HTTP body reader explicitly on the synchronous failure.
+			uploadProvider.Destroy()
+			_ = request.Body.Close()
+		}
+		responseHandler.finishBeforeStart(resultErr)
+		return nil, resultErr
+	}
+	initResult := t.initRequest(urlRequest, t.Engine, request.URL.String(), requestParams, callback, t.Executor)
 	requestParams.Destroy()
-	urlRequest.Start()
+	if initResult != ResultSuccess {
+		resultErr := roundTripperResultError("InitWithParams", initResult)
+		return cleanupBeforeStart(resultErr)
+	}
+	startResult := t.startRequest(urlRequest)
+	if startResult != ResultSuccess {
+		resultErr := roundTripperResultError("Start", startResult)
+		return cleanupBeforeStart(resultErr)
+	}
+	// Monitor the request context only after Start succeeded. Before that,
+	// Close/Cancel would act on an unstarted (or already destroyed) request.
+	go responseHandler.monitorContext(request.Context())
 	responseHandler.wg.Wait()
 	responseHandler.access.Lock()
 	resultErr := responseHandler.err
@@ -157,6 +228,7 @@ type urlResponse struct {
 	roundTripper *RoundTripper // prevent GC from finalizing RoundTripper while request is in progress
 
 	access     sync.Mutex
+	readMu     sync.Mutex
 	read       chan int
 	readBuffer Buffer
 	cancel     chan struct{}
@@ -165,6 +237,23 @@ type urlResponse struct {
 	// CheckRedirect declined a redirect. Canceling the native request for
 	// teardown must not turn that already-decided response into an error.
 	redirectRejected bool
+}
+
+// finishBeforeStart records a synchronous Init/Start failure before any
+// callback can exist. It wakes RoundTrip's wait and prevents a later waiter
+// from hanging forever; the caller has already destroyed the request/callback.
+func (r *urlResponse) finishBeforeStart(err error) {
+	r.access.Lock()
+	if r.err == nil {
+		r.err = err
+	}
+	r.wgDone.Do(r.wg.Done)
+	select {
+	case <-r.done:
+	default:
+		close(r.done)
+	}
+	r.access.Unlock()
 }
 
 func (r *urlResponse) monitorContext(ctx context.Context) {
@@ -220,6 +309,9 @@ func (r *urlResponse) OnResponseStarted(self URLRequestCallback, request URLRequ
 }
 
 func (r *urlResponse) Read(p []byte) (n int, err error) {
+	r.readMu.Lock()
+	defer r.readMu.Unlock()
+
 	select {
 	case <-r.done:
 		return 0, r.errorValue()
@@ -236,12 +328,32 @@ func (r *urlResponse) Read(p []byte) (n int, err error) {
 	default:
 	}
 
-	r.readBuffer = NewBuffer()
-	// No data callback is needed for a read Buffer: its backing storage is
-	// caller-owned. Passing a zero callback avoids creating an app-owned
-	// native callback stub for every Read (and never destroying it).
-	r.readBuffer.InitWithDataAndCallback(p, BufferCallback{})
-	r.request.Read(r.readBuffer)
+	buffer := r.roundTripper.newReadBuffer(p)
+	r.readBuffer = buffer
+	readResult := r.roundTripper.readRequest(r.request, buffer)
+	if readResult != ResultSuccess {
+		// A failed URLRequest.Read does not take ownership of the Buffer. The
+		// callback cannot arrive to return it, so destroy it here and record the
+		// failure before cancelling the still-live request.
+		if r.readBuffer.ptr == buffer.ptr {
+			r.readBuffer = Buffer{}
+		}
+		if r.err == nil {
+			r.err = roundTripperResultError("Read", readResult)
+		}
+		resultErr := r.err
+		r.access.Unlock()
+		if buffer.ptr != 0 {
+			buffer.Destroy()
+		}
+		// Wait for the true terminal callback after Cancel. close() sees that
+		// r.err is already set, keeps this specific error, and is the only owner
+		// that destroys the URLRequest. Read must not return while that terminal
+		// is still pending or leak the request registry entry.
+		r.request.Cancel()
+		<-r.done
+		return 0, resultErr
+	}
 	r.access.Unlock()
 
 	select {

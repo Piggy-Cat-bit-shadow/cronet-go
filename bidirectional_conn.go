@@ -509,8 +509,15 @@ func (c *bidirectionalHandler) OnStreamReady(stream BidirectionalStream) {
 
 func (c *bidirectionalHandler) OnResponseHeadersReceived(stream BidirectionalStream, headers map[string]string, negotiatedProtocol string) {
 	c.headers = headers
-	c.logger.DebugContext(c.ctx, "response received, protocol: ", negotiatedProtocol, ", status: ", headers[":status"])
 	c.handshakeOnce.Do(func() { close(c.handshake) })
+	// Native stream callbacks run on Chromium's network thread. User loggers
+	// are dispatched off that thread for the same ownership reason as the
+	// terminal callbacks below: a logger must not be able to call Close while
+	// the network thread is still inside an engine callback.
+	logger := c.logger
+	ctx := c.ctx
+	status := headers[":status"]
+	go logger.DebugContext(ctx, "response received, protocol: ", negotiatedProtocol, ", status: ", status)
 }
 
 func (c *bidirectionalHandler) OnReadCompleted(stream BidirectionalStream, bytesRead int) {
@@ -572,15 +579,26 @@ func (c *bidirectionalHandler) OnFailed(stream BidirectionalStream, netError int
 	// Terminal ownership comes first. In particular onTerminate releases the
 	// client's activeConnections reference before user-configurable logging runs.
 	// A logger that synchronously calls Client.Close therefore cannot deadlock
-	// waiting for this connection to terminate. The first terminal error also
-	// cannot be overwritten by a reentrant/late callback.
+	// waiting for this connection to terminate. It must run off the native
+	// callback thread: Chromium 154 invokes bidirectional callbacks on its
+	// network thread, where Engine.Shutdown returns the cannot-shutdown result
+	// (and abort with check-result enabled). Dispatching the optional user
+	// logger asynchronously keeps that thread free to finish the terminal
+	// callback and lets a logger-initiated Close shut down safely elsewhere.
+	// The first terminal error also cannot be overwritten by a reentrant/late
+	// callback.
 	if c.terminate(NetError(netError)) {
-		c.logger.WarnContext(c.ctx, "stream failed: ", NetError(netError))
+		logger := c.logger
+		ctx := c.ctx
+		terminalError := NetError(netError)
+		go logger.WarnContext(ctx, "stream failed: ", terminalError)
 	}
 }
 
 func (c *bidirectionalHandler) OnCanceled(stream BidirectionalStream) {
 	if c.terminate(context.Canceled) {
-		c.logger.DebugContext(c.ctx, "stream canceled")
+		logger := c.logger
+		ctx := c.ctx
+		go logger.DebugContext(ctx, "stream canceled")
 	}
 }
