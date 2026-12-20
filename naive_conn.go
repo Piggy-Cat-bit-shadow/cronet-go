@@ -6,6 +6,8 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"strings"
+	"sync/atomic"
 
 	"github.com/sagernet/sing/common/baderror"
 	"github.com/sagernet/sing/common/buf"
@@ -344,6 +346,10 @@ type naiveConn struct {
 	ctx    context.Context
 	conn   *BidirectionalConn
 	logger logger.ContextLogger
+	// paddingDisabled records that the server's CONNECT response did not
+	// negotiate the padding protocol. It is fulfilled by Handshake from the
+	// response headers, exactly as the reference client does.
+	paddingDisabled atomic.Bool
 	paddingConn
 }
 
@@ -362,6 +368,10 @@ func (c *naiveConn) Handshake() error {
 		c.logger.WarnContext(c.ctx, "handshake failed: ", err)
 		return err
 	}
+	if err = c.applyPaddingNegotiation(headers); err != nil {
+		c.logger.WarnContext(c.ctx, "handshake failed: ", err)
+		return err
+	}
 	c.logger.DebugContext(c.ctx, "handshake succeeded")
 	return nil
 }
@@ -377,30 +387,101 @@ func (c *naiveConn) HandshakeContext(ctx context.Context) error {
 		c.logger.WarnContext(c.ctx, "handshake failed: ", err)
 		return err
 	}
+	if err = c.applyPaddingNegotiation(headers); err != nil {
+		c.logger.WarnContext(c.ctx, "handshake failed: ", err)
+		return err
+	}
 	c.logger.DebugContext(c.ctx, "handshake succeeded")
 	return nil
 }
 
+// applyPaddingNegotiation selects the payload framing from the CONNECT response.
+//
+// The padding protocol is opt-in from the SERVER's answer as well as from the
+// client's request. The reference client (NaiveProxyDelegate::
+// ParsePaddingHeaders) uses padding-type-reply when present ("0" = no padding,
+// "1" = variant 1); without that header its presence-of-Padding fallback is
+// used. A plain HTTP/2 CONNECT proxy answers 200 without a Padding header, so
+// the tunnel stays raw. Without this the client kept sending and expecting
+// padded frames and could not talk to such a proxy at all.
+func (c *naiveConn) applyPaddingNegotiation(headers map[string]string) error {
+	var paddingTypeReply string
+	var hasPaddingTypeReply, hasPadding bool
+	for name, value := range headers {
+		switch {
+		case strings.EqualFold(name, "padding-type-reply"):
+			paddingTypeReply = strings.TrimSpace(value)
+			hasPaddingTypeReply = true
+		case strings.EqualFold(name, "padding"):
+			hasPadding = true
+		}
+	}
+	if hasPaddingTypeReply {
+		switch paddingTypeReply {
+		case "0":
+			c.paddingDisabled.Store(true)
+			return nil
+		case "1":
+			c.paddingDisabled.Store(false)
+			return nil
+		default:
+			return E.New("invalid padding-type-reply: ", paddingTypeReply)
+		}
+	}
+	if !hasPadding {
+		c.paddingDisabled.Store(true)
+	}
+	return nil
+}
+
 func (c *naiveConn) Read(p []byte) (n int, err error) {
-	n, err = c.readWithPadding(c.Conn, p)
+	if c.paddingDisabled.Load() {
+		n, err = c.Conn.Read(p)
+	} else {
+		n, err = c.readWithPadding(c.Conn, p)
+	}
 	return n, baderror.WrapH2(err)
 }
 
 func (c *naiveConn) Write(p []byte) (n int, err error) {
-	n, err = c.writeChunked(c.Conn, p)
+	if c.paddingDisabled.Load() {
+		n, err = writeFull(c.Conn, p)
+	} else {
+		n, err = c.writeChunked(c.Conn, p)
+	}
 	return n, baderror.WrapH2(err)
 }
 
 func (c *naiveConn) WriteBuffer(buffer *buf.Buffer) error {
 	defer buffer.Release()
-	err := c.writeBufferWithPadding(c.Conn, buffer)
+	var err error
+	if c.paddingDisabled.Load() {
+		_, err = writeFull(c.Conn, buffer.Bytes())
+	} else {
+		err = c.writeBufferWithPadding(c.Conn, buffer)
+	}
 	return baderror.WrapH2(err)
 }
 
-func (c *naiveConn) FrontHeadroom() int { return c.frontHeadroom() }
-func (c *naiveConn) RearHeadroom() int  { return c.rearHeadroom() }
-func (c *naiveConn) WriterMTU() int     { return c.writerMTU() }
-func (c *naiveConn) Upstream() any      { return c.Conn }
+func (c *naiveConn) FrontHeadroom() int {
+	if c.paddingDisabled.Load() {
+		return 0
+	}
+	return c.frontHeadroom()
+}
+func (c *naiveConn) RearHeadroom() int {
+	if c.paddingDisabled.Load() {
+		return 0
+	}
+	return c.rearHeadroom()
+}
+func (c *naiveConn) WriterMTU() int {
+	if c.paddingDisabled.Load() {
+		return 0
+	}
+	return c.writerMTU()
+}
+func (c *naiveConn) Upstream() any { return c.Conn }
 
 // EarlyCopyBufferGrowth asks the copy loop feeding this writer to grow its buffer after the FIRST
 // transfer instead of after the default 512000 bytes.
@@ -428,5 +509,9 @@ func (c *naiveConn) Upstream() any      { return c.Conn }
 // that opts in, which is what structural typing is for. The type is an interface on the sing-box
 // side, so this package does not import the adapter and no dependency is created in this direction.
 func (c *naiveConn) EarlyCopyBufferGrowth() bool { return true }
-func (c *naiveConn) ReaderReplaceable() bool     { return c.readerReplaceable() }
-func (c *naiveConn) WriterReplaceable() bool     { return c.writerReplaceable() }
+func (c *naiveConn) ReaderReplaceable() bool {
+	return c.paddingDisabled.Load() || c.readerReplaceable()
+}
+func (c *naiveConn) WriterReplaceable() bool {
+	return c.paddingDisabled.Load() || c.writerReplaceable()
+}
