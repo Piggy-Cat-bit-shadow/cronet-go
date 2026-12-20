@@ -65,6 +65,8 @@ func TestAuditLegacyUDPOnCloseSettlesBeforeShutdownReturns(t *testing.T) {
 	params.Destroy()
 	streamEngine := engine.StreamEngine()
 	conn := streamEngine.CreateConn(context.Background(), logger.NOP(), true, false)
+	streamTerminated := make(chan struct{})
+	conn.setOnTerminate(func() { close(streamTerminated) })
 	if err := conn.Start("CONNECT", "https://example.org:443", map[string]string{
 		"-force-quic": "true",
 	}, 0, false); err != nil {
@@ -83,11 +85,21 @@ func TestAuditLegacyUDPOnCloseSettlesBeforeShutdownReturns(t *testing.T) {
 	// Retire the CONNECT stream through its normal cancellation path while the
 	// Engine is still alive. The legacy Shutdown below is only about waiting
 	// for the blocked UDP dialer/on_close worker, not about owning active
-	// streams. Waiting for Done here also lets the Go callback registration be
-	// released by the real terminal callback instead of editing the registry.
+	// streams. conn.Done closes before the native stream Destroy is submitted;
+	// wait for terminate's onTerminate callback (after Destroy returned) so the
+	// Engine cannot be shut down before that native request has been committed.
 	if err := conn.Close(); err != nil {
 		engine.Destroy()
 		t.Fatalf("closing CONNECT connection while Engine is alive: %v", err)
+	}
+	select {
+	case <-streamTerminated:
+	case <-time.After(5 * time.Second):
+		close(release)
+		close(closeGate)
+		_ = engine.Shutdown()
+		engine.Destroy()
+		t.Fatal("CONNECT connection did not finish native stream Destroy before Shutdown")
 	}
 
 	shutdownDone := make(chan Result, 1)
@@ -112,8 +124,9 @@ func TestAuditLegacyUDPOnCloseSettlesBeforeShutdownReturns(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	close(closeGate)
+	var shutdownResult Result
 	select {
-	case <-shutdownDone:
+	case shutdownResult = <-shutdownDone:
 	case <-time.After(5 * time.Second):
 		engine.Destroy()
 		t.Fatal("legacy Shutdown did not return after UDP dialer was released")
@@ -134,11 +147,9 @@ func TestAuditLegacyUDPOnCloseSettlesBeforeShutdownReturns(t *testing.T) {
 	case <-exited:
 	default:
 	}
-	select {
-	case <-conn.Done():
-	case <-time.After(5 * time.Second):
+	if shutdownResult != ResultSuccess {
 		engine.Destroy()
-		t.Fatal("CONNECT connection did not retire through its normal terminal callback")
+		t.Fatalf("legacy Shutdown result = %v, want %v", shutdownResult, ResultSuccess)
 	}
 	engine.Destroy()
 	t.Log("AUDIT11 legacy: UDP on_close settled before legacy Shutdown returned")
