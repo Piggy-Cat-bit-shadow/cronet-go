@@ -138,8 +138,11 @@ func TestConcurrentCloseIsSafe(t *testing.T) {
 	}
 }
 
-// TestCloseRespectsContextCancellation proves a Close that cannot proceed returns
-// rather than hanging, which matters when the parent context is already dead.
+// TestCloseRespectsContextCancellation proves Close on a never-started client
+// does not wait for a live start when its parent context is already dead.
+// Close during Starting is deliberately different: it waits for Start's engine
+// cleanup owner so it cannot return while engines are still publishable (see
+// TestCloseDuringBlockedStartOwnsResult).
 func TestCloseRespectsContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // already cancelled

@@ -139,6 +139,9 @@ type NaiveClient struct {
 	quicSessionReceiveWindow  uint64
 	counter                   atomic.Uint64
 	started                   chan struct{}
+	lifecycleDone             chan struct{}
+	startedOnce               sync.Once
+	lifecycleDoneOnce         sync.Once
 	singleEngine              bool
 	engines                   []Engine
 	streamEngines             []streamConnector
@@ -146,18 +149,32 @@ type NaiveClient struct {
 	activeConnections         sync.WaitGroup
 	proxyWaitGroup            sync.WaitGroup
 	proxyCancel               context.CancelFunc
+	testHooks                 *naiveClientTestHooks
+}
+
+// naiveClientTestHooks are deterministic seams for the pure-Go lifecycle tests.
+// Production leaves them nil. They are deliberately on the client, not package
+// globals, so tests cannot accidentally perturb another client.
+type naiveClientTestHooks struct {
+	startEngine     func(tcpDialer Dialer, udpDialer UDPDialer, dnsServerAddress M.Socksaddr) (Engine, error)
+	streamConnector streamConnector
+	destroyEngine   func(Engine)
 }
 
 type NaiveClientOptions struct {
-	Context                   context.Context
-	ServerAddress             M.Socksaddr
-	ServerName                string
-	Username                  string
-	Password                  string
-	InsecureConcurrency       int
-	ReceiveWindow             uint64
-	ExtraHeaders              map[string]string
-	TrustedRootCertificates   string
+	Context                 context.Context
+	ServerAddress           M.Socksaddr
+	ServerName              string
+	Username                string
+	Password                string
+	InsecureConcurrency     int
+	ReceiveWindow           uint64
+	ExtraHeaders            map[string]string
+	TrustedRootCertificates string
+	// DNSResolver is required. Chromium's custom DNS sockets always route back
+	// through this callback (there is no bare/nil built-in fallback here); a
+	// caller without one must supply a policy resolver or fix its integration
+	// before constructing a NaiveClient.
 	DNSResolver               DNSResolverFunc
 	Logger                    logger.ContextLogger
 	Dialer                    N.Dialer
@@ -180,11 +197,28 @@ func NewNaiveClient(config NaiveClientOptions) (*NaiveClient, error) {
 	if err := ValidateExtraHeaders(config.ExtraHeaders); err != nil {
 		return nil, err
 	}
+	if err := validateNaiveClientConfig(config); err != nil {
+		return nil, err
+	}
 	err := checkLibrary()
 	if err != nil {
 		return nil, err
 	}
 	return newNaiveClientWithoutLibraryCheck(config)
+}
+
+// validateNaiveClientConfig contains the pure-Go constructor validation that
+// must not depend on whether a native Cronet library is installed. In
+// particular a nil DNSResolver is always "DNSResolver is required", never a
+// library-load failure that varies by host.
+func validateNaiveClientConfig(config NaiveClientOptions) error {
+	if !config.ServerAddress.IsValid() {
+		return E.New("invalid server address")
+	}
+	if config.DNSResolver == nil {
+		return E.New("DNSResolver is required")
+	}
+	return nil
 }
 
 // newNaiveClientWithoutLibraryCheck builds the client without requiring the native
@@ -200,11 +234,8 @@ func NewNaiveClient(config NaiveClientOptions) (*NaiveClient, error) {
 // It is unexported and performs no I/O, so it cannot be used to skip the library
 // check in production: NewNaiveClient always calls checkLibrary first.
 func newNaiveClientWithoutLibraryCheck(config NaiveClientOptions) (*NaiveClient, error) {
-	if !config.ServerAddress.IsValid() {
-		return nil, E.New("invalid server address")
-	}
-	if config.DNSResolver == nil {
-		return nil, E.New("DNSResolver is required")
+	if err := validateNaiveClientConfig(config); err != nil {
+		return nil, err
 	}
 
 	serverName := config.ServerName
@@ -267,7 +298,39 @@ func newNaiveClientWithoutLibraryCheck(config NaiveClientOptions) (*NaiveClient,
 		receiveWindow:             config.ReceiveWindow,
 		quicSessionReceiveWindow:  config.QUICSessionReceiveWindow,
 		started:                   make(chan struct{}),
+		lifecycleDone:             make(chan struct{}),
 	}, nil
+}
+
+func (c *NaiveClient) signalStarted() {
+	c.startedOnce.Do(func() { close(c.started) })
+}
+
+func (c *NaiveClient) signalLifecycleDone() {
+	c.lifecycleDoneOnce.Do(func() { close(c.lifecycleDone) })
+}
+
+func (c *NaiveClient) startEngineForStart(tcpDialer Dialer, udpDialer UDPDialer, dnsServerAddress M.Socksaddr) (Engine, error) {
+	if c.testHooks != nil && c.testHooks.startEngine != nil {
+		return c.testHooks.startEngine(tcpDialer, udpDialer, dnsServerAddress)
+	}
+	return c.startEngine(tcpDialer, udpDialer, dnsServerAddress)
+}
+
+func (c *NaiveClient) streamConnectorFor(engine Engine) streamConnector {
+	if c.testHooks != nil && c.testHooks.streamConnector != nil {
+		return c.testHooks.streamConnector
+	}
+	return engine.StreamEngine()
+}
+
+func (c *NaiveClient) destroyEngine(engine Engine) {
+	if c.testHooks != nil && c.testHooks.destroyEngine != nil {
+		c.testHooks.destroyEngine(engine)
+		return
+	}
+	engine.Shutdown()
+	engine.Destroy()
 }
 
 func (c *NaiveClient) Start() (err error) {
@@ -285,45 +348,36 @@ func (c *NaiveClient) Start() (err error) {
 
 	var startError error
 	var engines []Engine
+	published := false
 
-	// The engine creation path panics rather than returning an error when the native
-	// library cannot be loaded (internal/cronet.ensureLoaded calls panic(err), reached
-	// through NewEngine). Convert that into an ordinary error.
-	//
-	// Without this, Start panics and the deferred cleanup below NEVER RUNS, because a
-	// panic unwinds past it. The result was that a failed start left the state at
-	// clientStateStarting, never closed the started channel, and leaked any engines
-	// already created - so every later Start returned "start already in progress" and
-	// every Close blocked forever waiting on that channel.
+	// There is exactly one owner of cleanup. A successful publication returns
+	// before cleanup; a failure, a panic, and a Close that took Starting away
+	// all take this path. In the last case Start still owns the engines it
+	// built and destroys them itself: Close never returns while they could
+	// still be published as Running.
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			startError = E.Cause(panicError(recovered), "start cronet engine")
-			if c.proxyCancel != nil {
-				c.proxyCancel()
-			}
-			for _, engine := range engines {
-				engine.Shutdown()
-				engine.Destroy()
-			}
-			c.state.Store(uint32(clientStateClosed))
-			close(c.started)
-			err = startError
+			err = E.Cause(panicError(recovered), "start cronet engine")
 		}
-	}()
-
-	defer func() {
-		if startError != nil {
-			if c.proxyCancel != nil {
-				c.proxyCancel()
-			}
-			for _, engine := range engines {
-				engine.Shutdown()
-				engine.Destroy()
-			}
-			c.state.Store(uint32(clientStateClosed))
-			close(c.started)
-			err = startError
+		if err == nil && published {
+			return
 		}
+		if err == nil {
+			err = net.ErrClosed
+		}
+		if c.proxyCancel != nil {
+			c.proxyCancel()
+		}
+		for _, engine := range engines {
+			c.destroyEngine(engine)
+		}
+		// Do not retain handles that are about to be destroyed, and do not let a
+		// later Engine()/WithEngine observe a half-started client.
+		c.engines = nil
+		c.streamEngines = nil
+		c.state.Store(uint32(clientStateClosed))
+		c.signalStarted()
+		c.signalLifecycleDone()
 	}()
 
 	proxyContext, proxyCancel := context.WithCancel(c.ctx)
@@ -481,7 +535,7 @@ func (c *NaiveClient) Start() (err error) {
 	}
 	for i := 0; i < engineCount; i++ {
 		var engine Engine
-		engine, startError = c.startEngine(tcpDialer, udpDialer, dnsServerAddress)
+		engine, startError = c.startEngineForStart(tcpDialer, udpDialer, dnsServerAddress)
 		if startError != nil {
 			return startError
 		}
@@ -491,12 +545,21 @@ func (c *NaiveClient) Start() (err error) {
 	c.engines = engines
 	streamEngines := make([]streamConnector, len(engines))
 	for index, engine := range engines {
-		streamEngines[index] = engine.StreamEngine()
+		streamEngines[index] = c.streamConnectorFor(engine)
 	}
 	c.streamEngines = streamEngines
 
-	c.state.Store(uint32(clientStateRunning))
-	close(c.started)
+	// Publication gate. Close can change Starting to Closing while native
+	// engine construction is in flight; a plain state Store here would turn a
+	// completed Close into a live Running client. The CAS is the single point
+	// that publishes both the engines and the Running state. If Close won, the
+	// deferred cleanup destroys the engines and the same Close wakes only
+	// after that cleanup.
+	if !c.state.CompareAndSwap(uint32(clientStateStarting), uint32(clientStateRunning)) {
+		return net.ErrClosed
+	}
+	published = true
+	c.signalStarted()
 	return nil
 }
 
@@ -576,11 +639,52 @@ func (c *NaiveClient) startEngine(tcpDialer Dialer, udpDialer UDPDialer, dnsServ
 	return engine, nil
 }
 
+// Engine returns a raw borrowed handle to the primary Cronet engine while the
+// client is Running. It is intended for diagnostics/control that the caller
+// coordinates with the client's lifetime (for example StartNetLogToFile).
+//
+// # Lifetime: the returned Engine carries no ownership or lease
+//
+// Engine() returns only a uintptr-backed value. It is NOT safe to retain or use
+// the returned Engine concurrently with Close: Close can begin immediately after
+// this method returns, destroy the native object, and leave the caller with a
+// dangling handle. The Running check here is only a snapshot check; it does not
+// extend the engine's lifetime. A caller that cannot serialize Close outside the
+// Engine call should use WithEngine, whose callback runs while Close's
+// destruction path is excluded. CloseAllConnections is guarded separately, but
+// it does not make a previously returned Engine() handle safe either.
 func (c *NaiveClient) Engine() Engine {
 	if clientState(c.state.Load()) != clientStateRunning {
 		return Engine{}
 	}
+	c.lifecycleMu.RLock()
+	defer c.lifecycleMu.RUnlock()
+	if clientState(c.state.Load()) != clientStateRunning || len(c.engines) == 0 {
+		return Engine{}
+	}
 	return c.engines[0]
+}
+
+// WithEngine runs fn with the primary engine while holding the lifecycle read
+// guard that Close's destruction path must acquire before it can shut down the
+// engines. This is the supported ownership window for callers that need to use
+// a raw Engine across more than the returning expression.
+//
+// fn MUST NOT call Close on this client, or wait for another goroutine that is
+// calling Close: Close waits for this read guard, so waiting for Close from
+// inside fn is a deadlock. Use fn only for bounded engine operations such as
+// starting/stopping a net log or querying diagnostics. The guard does not make
+// the Engine value valid after fn returns; do not store it.
+func (c *NaiveClient) WithEngine(fn func(Engine) error) error {
+	if fn == nil {
+		return os.ErrInvalid
+	}
+	c.lifecycleMu.RLock()
+	defer c.lifecycleMu.RUnlock()
+	if clientState(c.state.Load()) != clientStateRunning || len(c.engines) == 0 {
+		return net.ErrClosed
+	}
+	return fn(c.engines[0])
 }
 
 func (c *NaiveClient) CloseAllConnections() {
@@ -747,16 +851,20 @@ func (c *NaiveClient) Close() error {
 		switch state {
 		case clientStateCreated:
 			if c.state.CompareAndSwap(uint32(clientStateCreated), uint32(clientStateClosed)) {
-				close(c.started)
+				c.signalStarted()
+				c.signalLifecycleDone()
 				return nil
 			}
 
 		case clientStateStarting:
-			select {
-			case <-c.started:
-				continue
-			case <-c.ctx.Done():
-				return c.ctx.Err()
+			// Close takes ownership of a start in flight by moving Starting to
+			// Closing. Start's publication CAS then cannot succeed. This Close
+			// (and every other Close while the transition is in progress) waits
+			// for Start's single cleanup owner to reach Closed; the client
+			// context ending is not permission to return and abandon the engines.
+			if c.state.CompareAndSwap(uint32(clientStateStarting), uint32(clientStateClosing)) {
+				<-c.lifecycleDone
+				return nil
 			}
 
 		case clientStateRunning:
@@ -766,6 +874,9 @@ func (c *NaiveClient) Close() error {
 			return c.doClose()
 
 		case clientStateClosing:
+			// A Close already owns the transition. Do not return to the caller
+			// while the engine teardown is still in progress.
+			<-c.lifecycleDone
 			return nil
 
 		case clientStateClosed:
@@ -791,11 +902,11 @@ func (c *NaiveClient) doClose() error {
 	c.proxyWaitGroup.Wait()
 	c.activeConnections.Wait()
 	for _, engine := range c.engines {
-		engine.Shutdown()
-		engine.Destroy()
+		c.destroyEngine(engine)
 	}
 
 	c.state.Store(uint32(clientStateClosed))
+	c.signalLifecycleDone()
 	return nil
 }
 

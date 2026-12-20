@@ -215,13 +215,20 @@ func (c *BidirectionalConn) cancelLocked() {
 	c.stream.Cancel()
 }
 
-func (c *BidirectionalConn) terminate(err error) {
+// terminate performs the one terminal transition and returns whether this call
+// owned it. Destroy is only an asynchronous deletion request, but terminal
+// ownership here is closed(c.done), not that return value: only this winning
+// call releases pins and onTerminate. A duplicate/late terminal callback must
+// not overwrite the first error or invoke the lifecycle release again.
+func (c *BidirectionalConn) terminate(err error) bool {
 	var onTerminate func()
+	owned := false
 	c.access.Lock()
-	c.readDoneOnce.Do(func() { close(c.readDone) })
-	c.writeDoneOnce.Do(func() { close(c.writeDone) })
-	c.cancelled = true
 	c.doneOnce.Do(func() {
+		owned = true
+		c.readDoneOnce.Do(func() { close(c.readDone) })
+		c.writeDoneOnce.Do(func() { close(c.writeDone) })
+		c.cancelled = true
 		c.err = err
 		close(c.done)
 		onTerminate = c.onTerminate
@@ -235,6 +242,9 @@ func (c *BidirectionalConn) terminate(err error) {
 		}
 	})
 	c.access.Unlock()
+	if !owned {
+		return false
+	}
 
 	// Terminal safety net for pinning.
 	//
@@ -262,6 +272,7 @@ func (c *BidirectionalConn) terminate(err error) {
 	if onTerminate != nil {
 		onTerminate()
 	}
+	return true
 }
 
 func (c *BidirectionalConn) Read(p []byte) (n int, err error) {
@@ -562,11 +573,18 @@ func (c *bidirectionalHandler) OnSucceeded(stream BidirectionalStream) {
 }
 
 func (c *bidirectionalHandler) OnFailed(stream BidirectionalStream, netError int) {
-	c.logger.WarnContext(c.ctx, "stream failed: ", NetError(netError))
-	c.terminate(NetError(netError))
+	// Terminal ownership comes first. In particular onTerminate releases the
+	// client's activeConnections reference before user-configurable logging runs.
+	// A logger that synchronously calls Client.Close therefore cannot deadlock
+	// waiting for this connection to terminate. The first terminal error also
+	// cannot be overwritten by a reentrant/late callback.
+	if c.terminate(NetError(netError)) {
+		c.logger.WarnContext(c.ctx, "stream failed: ", NetError(netError))
+	}
 }
 
 func (c *bidirectionalHandler) OnCanceled(stream BidirectionalStream) {
-	c.logger.DebugContext(c.ctx, "stream canceled")
-	c.terminate(context.Canceled)
+	if c.terminate(context.Canceled) {
+		c.logger.DebugContext(c.ctx, "stream canceled")
+	}
 }
