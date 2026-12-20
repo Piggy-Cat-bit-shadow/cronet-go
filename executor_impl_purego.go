@@ -42,7 +42,11 @@ func executorExecuteCallback(self, command uintptr) uintptr {
 	entry := executors[self]
 	executorAccess.RUnlock()
 	if entry == nil || entry.destroyed.Load() {
-		return 0 // Post-destroy callback, silently ignore
+		// Cronet_Executor takes ownership of |command| and requires it to be
+		// destroyed even when the executor is shutting down. Dropping the
+		// command here would leak the native runnable.
+		Runnable{command}.Destroy()
+		return 0
 	}
 	entry.executeFunc(Executor{self}, Runnable{command})
 	return 0
@@ -64,11 +68,8 @@ func (e Executor) Destroy() {
 	entry := executors[e.ptr]
 	if entry != nil {
 		entry.destroyed.Store(true)
+		delete(executors, e.ptr)
 	}
 	executorAccess.Unlock()
 	cronet.ExecutorDestroy(e.ptr)
-	// Cleanup after C destroy
-	executorAccess.Lock()
-	delete(executors, e.ptr)
-	executorAccess.Unlock()
 }

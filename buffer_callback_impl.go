@@ -40,12 +40,13 @@ func NewBufferCallback(callbackFunc BufferCallbackFunc) BufferCallback {
 }
 
 func (c BufferCallback) destroy() {
-	bufferCallbackAccess.RLock()
+	bufferCallbackAccess.Lock()
 	entry := bufferCallbackMap[c.ptr]
-	bufferCallbackAccess.RUnlock()
 	if entry != nil {
 		entry.destroyed.Store(true)
+		delete(bufferCallbackMap, c.ptr)
 	}
+	bufferCallbackAccess.Unlock()
 }
 
 //export cronetBufferCallbackOnDestroy
@@ -61,6 +62,8 @@ func cronetBufferCallbackOnDestroy(self C.Cronet_BufferCallbackPtr, buffer C.Cro
 		entry.callback(BufferCallback{ptrInt}, Buffer{uintptr(unsafe.Pointer(buffer))})
 	}
 	bufferCallbackAccess.Lock()
-	delete(bufferCallbackMap, ptrInt)
+	if bufferCallbackMap[ptrInt] == entry {
+		delete(bufferCallbackMap, ptrInt)
+	}
 	bufferCallbackAccess.Unlock()
 }

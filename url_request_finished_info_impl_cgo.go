@@ -45,13 +45,10 @@ func (l URLRequestFinishedInfoListener) Destroy() {
 	entry := urlRequestFinishedInfoListenerMap[l.ptr]
 	if entry != nil {
 		entry.destroyed.Store(true)
+		delete(urlRequestFinishedInfoListenerMap, l.ptr)
 	}
 	urlRequestFinishedInfoListenerAccess.Unlock()
 	C.Cronet_RequestFinishedInfoListener_Destroy(C.Cronet_RequestFinishedInfoListenerPtr(unsafe.Pointer(l.ptr)))
-	// Cleanup after C destroy
-	urlRequestFinishedInfoListenerAccess.Lock()
-	delete(urlRequestFinishedInfoListenerMap, l.ptr)
-	urlRequestFinishedInfoListenerAccess.Unlock()
 }
 
 //export cronetURLRequestFinishedInfoListenerOnRequestFinished

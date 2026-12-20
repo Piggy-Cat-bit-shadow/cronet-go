@@ -93,32 +93,32 @@ func bsOnResponseTrailersReceivedCallback(stream, trailers uintptr) uintptr {
 }
 
 func bsOnSucceededCallback(stream uintptr) uintptr {
-	cb := instanceOfBidirectionalStreamCallback(stream)
-	if cb == nil {
+	entry := bidirectionalStreamEntryFor(stream)
+	if entry == nil {
 		return 0
 	}
-	cb.OnSucceeded(BidirectionalStream{stream})
-	cleanupBidirectionalStream(stream)
+	entry.callback.OnSucceeded(BidirectionalStream{stream})
+	cleanupBidirectionalStream(stream, entry)
 	return 0
 }
 
 func bsOnFailedCallback(stream uintptr, netError int32) uintptr {
-	cb := instanceOfBidirectionalStreamCallback(stream)
-	if cb == nil {
+	entry := bidirectionalStreamEntryFor(stream)
+	if entry == nil {
 		return 0
 	}
-	cb.OnFailed(BidirectionalStream{stream}, int(netError))
-	cleanupBidirectionalStream(stream)
+	entry.callback.OnFailed(BidirectionalStream{stream}, int(netError))
+	cleanupBidirectionalStream(stream, entry)
 	return 0
 }
 
 func bsOnCanceledCallback(stream uintptr) uintptr {
-	cb := instanceOfBidirectionalStreamCallback(stream)
-	if cb == nil {
+	entry := bidirectionalStreamEntryFor(stream)
+	if entry == nil {
 		return 0
 	}
-	cb.OnCanceled(BidirectionalStream{stream})
-	cleanupBidirectionalStream(stream)
+	entry.callback.OnCanceled(BidirectionalStream{stream})
+	cleanupBidirectionalStream(stream, entry)
 	return 0
 }
 

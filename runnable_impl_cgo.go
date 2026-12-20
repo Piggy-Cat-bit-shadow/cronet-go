@@ -42,12 +42,13 @@ func NewRunnable(runFunc RunnableRunFunc) Runnable {
 }
 
 func (r Runnable) Destroy() {
-	runnableAccess.RLock()
+	runnableAccess.Lock()
 	entry := runnableMap[r.ptr]
-	runnableAccess.RUnlock()
 	if entry != nil {
 		entry.destroyed.Store(true)
+		delete(runnableMap, r.ptr)
 	}
+	runnableAccess.Unlock()
 	C.Cronet_Runnable_Destroy(C.Cronet_RunnablePtr(unsafe.Pointer(r.ptr)))
 }
 
@@ -61,8 +62,12 @@ func cronetRunnableRun(self C.Cronet_RunnablePtr) {
 		return // Post-destroy callback, silently ignore
 	}
 	entry.runFunc(Runnable{ptr})
-	// Run is one-shot - safe to cleanup
+	// Run is one-shot. Only drop the entry we actually dispatched: the
+	// callback may have destroyed this runnable and allocated a replacement
+	// that reuses the same native address.
 	runnableAccess.Lock()
-	delete(runnableMap, ptr)
+	if runnableMap[ptr] == entry {
+		delete(runnableMap, ptr)
+	}
 	runnableAccess.Unlock()
 }

@@ -26,10 +26,10 @@ func NewURLRequestStatusListener(onStatusFunc URLRequestStatusListenerOnStatusFu
 }
 
 func (l URLRequestStatusListener) Destroy() {
-	C.Cronet_UrlRequestStatusListener_Destroy(C.Cronet_UrlRequestStatusListenerPtr(unsafe.Pointer(l.ptr)))
 	urlRequestStatusListenerAccess.Lock()
 	delete(urlRequestStatusListenerMap, l.ptr)
 	urlRequestStatusListenerAccess.Unlock()
+	C.Cronet_UrlRequestStatusListener_Destroy(C.Cronet_UrlRequestStatusListenerPtr(unsafe.Pointer(l.ptr)))
 }
 
 var (

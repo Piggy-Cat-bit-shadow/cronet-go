@@ -112,30 +112,33 @@ func cronetBidirectionalStreamOnResponseTrailersReceived(stream *C.bidirectional
 
 //export cronetBidirectionalStreamOnSucceed
 func cronetBidirectionalStreamOnSucceed(stream *C.bidirectional_stream) {
-	callback := instanceOfBidirectionalStream(stream)
-	if callback == nil {
+	ptr := uintptr(unsafe.Pointer(stream))
+	entry := bidirectionalStreamEntryFor(ptr)
+	if entry == nil {
 		return
 	}
-	callback.OnSucceeded(cBidirectionalStreamToGo(stream))
-	cleanupBidirectionalStream(uintptr(unsafe.Pointer(stream)))
+	entry.callback.OnSucceeded(cBidirectionalStreamToGo(stream))
+	cleanupBidirectionalStream(ptr, entry)
 }
 
 //export cronetBidirectionalStreamOnFailed
 func cronetBidirectionalStreamOnFailed(stream *C.bidirectional_stream, netError C.int) {
-	callback := instanceOfBidirectionalStream(stream)
-	if callback == nil {
+	ptr := uintptr(unsafe.Pointer(stream))
+	entry := bidirectionalStreamEntryFor(ptr)
+	if entry == nil {
 		return
 	}
-	callback.OnFailed(cBidirectionalStreamToGo(stream), int(netError))
-	cleanupBidirectionalStream(uintptr(unsafe.Pointer(stream)))
+	entry.callback.OnFailed(cBidirectionalStreamToGo(stream), int(netError))
+	cleanupBidirectionalStream(ptr, entry)
 }
 
 //export cronetBidirectionalStreamOnCanceled
 func cronetBidirectionalStreamOnCanceled(stream *C.bidirectional_stream) {
-	callback := instanceOfBidirectionalStream(stream)
-	if callback == nil {
+	ptr := uintptr(unsafe.Pointer(stream))
+	entry := bidirectionalStreamEntryFor(ptr)
+	if entry == nil {
 		return
 	}
-	callback.OnCanceled(cBidirectionalStreamToGo(stream))
-	cleanupBidirectionalStream(uintptr(unsafe.Pointer(stream)))
+	entry.callback.OnCanceled(cBidirectionalStreamToGo(stream))
+	cleanupBidirectionalStream(ptr, entry)
 }

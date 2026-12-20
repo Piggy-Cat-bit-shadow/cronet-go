@@ -14,6 +14,9 @@ func NewURLRequest() URLRequest {
 
 func (r URLRequest) Destroy() {
 	C.Cronet_UrlRequest_Destroy(C.Cronet_UrlRequestPtr(unsafe.Pointer(r.ptr)))
+	urlRequestHandlerAccess.Lock()
+	delete(urlRequestHandlerMap, r.ptr)
+	urlRequestHandlerAccess.Unlock()
 }
 
 // InitWithParams
