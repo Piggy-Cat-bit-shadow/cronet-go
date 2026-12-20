@@ -48,6 +48,11 @@ func (p EngineParams) SetExperimentalOption(key string, value any) error {
 		if err := json.Unmarshal([]byte(options), &experimentalOptions); err != nil {
 			return err
 		}
+		if experimentalOptions == nil {
+			// A raw "null" document unmarshals into a nil map. Treat it as an
+			// empty option object instead of panicking on the next assignment.
+			experimentalOptions = make(map[string]any)
+		}
 	}
 
 	if value == nil {
@@ -316,6 +321,12 @@ func (p EngineParams) SetNaivePreambleOptions(enable bool, tunnelTimeout time.Du
 	if !enable {
 		return p.SetExperimentalOption("NaivePreamble", nil)
 	}
+	if err := validateCronetMillisecondsOption("tunnel_timeout_ms", tunnelTimeout); err != nil {
+		return err
+	}
+	if err := validateCronetMillisecondsOption("preamble_timeout_ms", preambleTimeout); err != nil {
+		return err
+	}
 	options := map[string]any{
 		"enable": true,
 	}
@@ -326,4 +337,22 @@ func (p EngineParams) SetNaivePreambleOptions(enable bool, tunnelTimeout time.Du
 		options["preamble_timeout_ms"] = preambleTimeout.Milliseconds()
 	}
 	return p.SetExperimentalOption("NaivePreamble", options)
+}
+
+// Native reads these timeout fields through base::DictValue::FindInt. A JSON
+// integer outside the signed 32-bit range is decoded as a double and ignored,
+// silently leaving the default timeout in place, and positive sub-millisecond
+// durations truncate to the same "unset" representation.
+func validateCronetMillisecondsOption(name string, value time.Duration) error {
+	if value <= 0 {
+		return nil
+	}
+	milliseconds := value.Milliseconds()
+	if milliseconds == 0 {
+		return fmt.Errorf("%s %s is below Cronet's one-millisecond option resolution", name, value)
+	}
+	if milliseconds > math.MaxInt32 {
+		return fmt.Errorf("%s %d exceeds Cronet's signed 32-bit option range (max %d)", name, milliseconds, int64(math.MaxInt32))
+	}
+	return nil
 }

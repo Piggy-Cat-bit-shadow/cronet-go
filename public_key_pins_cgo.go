@@ -55,6 +55,20 @@ func (p PublicKeyPins) ClearPinnedSHA256() {
 	C.Cronet_PublicKeyPins_pins_sha256_clear(C.Cronet_PublicKeyPinsPtr(unsafe.Pointer(p.ptr)))
 }
 
+// AddPinSHA256, PinSHA256Size and PinSHA256At are the purego-compatible
+// spellings of AddPinnedSHA256, PinnedSHA256Size and PinnedSHA256At.
+func (p PublicKeyPins) AddPinSHA256(pin string) {
+	p.AddPinnedSHA256(pin)
+}
+
+func (p PublicKeyPins) PinSHA256Size() int {
+	return p.PinnedSHA256Size()
+}
+
+func (p PublicKeyPins) PinSHA256At(index int) string {
+	return p.PinnedSHA256At(index)
+}
+
 // SetIncludeSubdomains set whether the pinning policy should be applied to subdomains of |host|.
 func (p PublicKeyPins) SetIncludeSubdomains(includeSubdomains bool) {
 	C.Cronet_PublicKeyPins_include_subdomains_set(C.Cronet_PublicKeyPinsPtr(unsafe.Pointer(p.ptr)), C.bool(includeSubdomains))

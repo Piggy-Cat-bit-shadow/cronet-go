@@ -71,6 +71,9 @@ func NewEngine() Engine {
 
 func (e Engine) Destroy() {
 	C.Cronet_Engine_Destroy(C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)))
+	engineHandlerAccess.Lock()
+	delete(engineHandlerMap, e.ptr)
+	engineHandlerAccess.Unlock()
 	dialerAccess.Lock()
 	delete(dialerMap, e.ptr)
 	dialerAccess.Unlock()

@@ -34,6 +34,23 @@ func (p PublicKeyPins) PinSHA256At(index int) string {
 	return cronet.PublicKeyPinsPinsSha256At(p.ptr, uint32(index))
 }
 
+// AddPinnedSHA256 is the CGO-compatible spelling of AddPinSHA256.
+func (p PublicKeyPins) AddPinnedSHA256(pin string) {
+	p.AddPinSHA256(pin)
+}
+
+func (p PublicKeyPins) PinnedSHA256Size() int {
+	return p.PinSHA256Size()
+}
+
+func (p PublicKeyPins) PinnedSHA256At(index int) string {
+	return p.PinSHA256At(index)
+}
+
+func (p PublicKeyPins) ClearPinnedSHA256() {
+	cronet.PublicKeyPinsPinsSha256Clear(p.ptr)
+}
+
 func (p PublicKeyPins) SetIncludeSubdomains(include bool) {
 	cronet.PublicKeyPinsIncludeSubdomainsSet(p.ptr, include)
 }

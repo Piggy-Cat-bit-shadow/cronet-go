@@ -31,3 +31,19 @@ func (i RequestFinishedInfo) AnnotationAt(index int) unsafe.Pointer {
 func (i RequestFinishedInfo) FinishedReason() URLRequestFinishedInfoFinishedReason {
 	return URLRequestFinishedInfoFinishedReason(cronet.RequestFinishedInfoFinishedReasonGet(i.ptr))
 }
+
+func (i RequestFinishedInfo) SetMetrics(metrics Metrics) {
+	cronet.RequestFinishedInfoMetricsSet(i.ptr, metrics.ptr)
+}
+
+func (i RequestFinishedInfo) AddAnnotation(annotation unsafe.Pointer) {
+	cronet.RequestFinishedInfoAnnotationsAdd(i.ptr, uintptr(annotation))
+}
+
+func (i RequestFinishedInfo) ClearAnnotations() {
+	cronet.RequestFinishedInfoAnnotationsClear(i.ptr)
+}
+
+func (i RequestFinishedInfo) SetFinishedReason(reason URLRequestFinishedInfoFinishedReason) {
+	cronet.RequestFinishedInfoFinishedReasonSet(i.ptr, int32(reason))
+}
