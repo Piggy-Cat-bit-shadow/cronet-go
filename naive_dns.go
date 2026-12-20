@@ -247,9 +247,15 @@ func serveDNSPacketConn(ctx context.Context, conn net.PacketConn, resolver DNSRe
 	}
 }
 
+// maxDNSStreamQueuedRequests bounds read-ahead on one TCP DNS connection. The
+// reader must not block handing a second frame to a worker which is still in
+// the first resolver: it has to keep reading so peer EOF cancels that resolver.
+const maxDNSStreamQueuedRequests = 64
+
 // readDNSStreamRequests reads frames until the peer closes, a framing error
-// occurs, or ctx ends. It runs beside the resolver so a peer closing an
-// abandoned TCP DNS connection is observed even while the resolver is blocked.
+// occurs, ctx ends, or the bounded read-ahead queue is exhausted. It runs
+// beside the resolver so a peer closing an abandoned TCP DNS connection is
+// observed even while the resolver is blocked.
 func readDNSStreamRequests(ctx context.Context, conn net.Conn, requests chan<- *mDNS.Msg) error {
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
@@ -283,9 +289,16 @@ func readDNSStreamRequests(ctx context.Context, conn net.Conn, requests chan<- *
 			continue
 		}
 		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		select {
 		case requests <- &request:
 		case <-ctx.Done():
 			return ctx.Err()
+		default:
+			return E.New("DNS stream request queue exceeds ", maxDNSStreamQueuedRequests, " frames")
 		}
 	}
 }
@@ -312,7 +325,7 @@ func serveDNSStreamConn(ctx context.Context, conn net.Conn, resolver DNSResolver
 		}()
 	}
 
-	requests := make(chan *mDNS.Msg)
+	requests := make(chan *mDNS.Msg, maxDNSStreamQueuedRequests)
 	readError := make(chan error, 1)
 	go func() {
 		err := readDNSStreamRequests(connCtx, conn, requests)

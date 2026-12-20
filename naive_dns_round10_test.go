@@ -122,6 +122,56 @@ func TestStreamBridgeCancelsResolverOnParentContext(t *testing.T) {
 	}
 }
 
+// A TCP client may pipeline a second DNS query before Chromium closes an
+// abandoned connection. The reader must put that second frame into bounded
+// read-ahead storage and keep reading; blocking on an unbuffered handoff would
+// hide the following peer EOF while the first resolver is still blocked.
+func TestStreamBridgeCancelsResolverWhenPeerClosesAfterSecondQueuedFrame(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	resolverStarted := make(chan struct{}, 1)
+	resolverExit := make(chan error, 1)
+	resolver := func(resolveCtx context.Context, request *mDNS.Msg) *mDNS.Msg {
+		resolverStarted <- struct{}{}
+		select {
+		case <-resolveCtx.Done():
+			resolverExit <- resolveCtx.Err()
+		case <-time.After(2 * time.Second):
+			resolverExit <- errors.New("resolver ctx stayed live after peer closed with a second queued frame")
+		}
+		return nil
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- serveDNSStreamConn(ctx, server, resolver) }()
+	writeRound10StreamQuery(t, client)
+	waitForLifecycleSignal(t, resolverStarted, "first resolver entered")
+	// net.Pipe.Write completes only after the reader consumed this complete
+	// second frame. At this point the first resolver is still deliberately
+	// blocked waiting for its context to be cancelled.
+	writeRound10StreamQuery(t, client)
+	_ = client.Close()
+
+	select {
+	case err := <-resolverExit:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("resolver context with second queued frame = %v, want context.Canceled", err)
+		}
+	case <-time.After(750 * time.Millisecond):
+		t.Fatal("peer close with a second queued frame did not cancel the blocked resolver within 750ms")
+	}
+	select {
+	case err := <-serveDone:
+		if err == nil {
+			t.Fatal("serveDNSStreamConn returned nil after peer closed with a second queued frame")
+		}
+	case <-time.After(750 * time.Millisecond):
+		t.Fatal("serveDNSStreamConn did not exit after second-frame peer close")
+	}
+}
+
 // Multiple length-prefixed queries on one TCP DNS connection still work after
 // the reader/worker split; this is the common Chromium TCP retry + reuse path.
 func TestStreamBridgeReaderSplitAnswersSequentialQueries(t *testing.T) {

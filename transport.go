@@ -22,15 +22,19 @@ type RoundTripper struct {
 	closeExecutor bool
 	executorQueue *roundTripperExecutorQueue
 	testHooks     *roundTripperTestHooks
+	initMu        sync.Mutex
+	defaultsReady bool
 }
 
 // roundTripperTestHooks are unexported deterministic failure seams. Production
 // RoundTripper leaves testHooks nil and calls the native methods directly.
 type roundTripperTestHooks struct {
-	initRequest  func(URLRequest, Engine, string, URLRequestParams, URLRequestCallback, Executor) Result
-	startRequest func(URLRequest) Result
-	readRequest  func(URLRequest, Buffer) Result
-	newBuffer    func([]byte) Buffer
+	initRequest      func(URLRequest, Engine, string, URLRequestParams, URLRequestCallback, Executor) Result
+	startRequest     func(URLRequest) Result
+	readRequest      func(URLRequest, Buffer) Result
+	newBuffer        func([]byte) Buffer
+	afterDefaultInit func()
+	destroyRequest   func(URLRequest)
 }
 
 // roundTripperExecutorQueue serializes callbacks for the executor owned by a
@@ -113,11 +117,29 @@ func (t *RoundTripper) newReadBuffer(data []byte) Buffer {
 	return buffer
 }
 
+func (t *RoundTripper) destroyRequest(request URLRequest) {
+	if t.testHooks != nil && t.testHooks.destroyRequest != nil {
+		t.testHooks.destroyRequest(request)
+		return
+	}
+	request.Destroy()
+}
+
 func roundTripperResultError(operation string, result Result) error {
 	return fmt.Errorf("cronet: URLRequest.%s returned result %d", operation, int(result))
 }
 
-func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+// ensureDefaults initializes the lazily-owned Engine/Executor once, even when
+// several goroutines call RoundTrip concurrently for the first time. Public
+// Engine/Executor fields are read only under this lock during initialization;
+// callers must configure them (and CheckRedirect/test hooks) before sharing the
+// RoundTripper between requests.
+func (t *RoundTripper) ensureDefaults() (Engine, Executor) {
+	t.initMu.Lock()
+	defer t.initMu.Unlock()
+	if t.defaultsReady {
+		return t.Engine, t.Executor
+	}
 	var emptyEngine Engine
 	if t.Engine == emptyEngine {
 		engineParams := NewEngineParams()
@@ -129,7 +151,6 @@ func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) 
 		t.Engine.StartWithParams(engineParams)
 		engineParams.Destroy()
 		t.closeEngine = true
-		runtime.SetFinalizer(t, (*RoundTripper).close)
 	}
 	var emptyExecutor Executor
 	if t.Executor == emptyExecutor {
@@ -137,11 +158,19 @@ func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) 
 		t.Executor = NewExecutor(queue.execute)
 		t.executorQueue = queue
 		t.closeExecutor = true
-		if !t.closeEngine {
-			runtime.SetFinalizer(t, (*RoundTripper).close)
-		}
 	}
+	if t.closeEngine || t.closeExecutor {
+		runtime.SetFinalizer(t, (*RoundTripper).close)
+	}
+	t.defaultsReady = true
+	if t.testHooks != nil && t.testHooks.afterDefaultInit != nil {
+		t.testHooks.afterDefaultInit()
+	}
+	return t.Engine, t.Executor
+}
 
+func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	engine, executor := t.ensureDefaults()
 	requestParams := NewURLRequestParams()
 	if request.Method == "" {
 		requestParams.SetMethod("GET")
@@ -161,7 +190,7 @@ func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) 
 	if request.Body != nil {
 		uploadProvider = NewUploadDataProvider(&bodyUploadProvider{request.Body, request.GetBody, request.ContentLength})
 		requestParams.SetUploadDataProvider(uploadProvider)
-		requestParams.SetUploadDataExecutor(t.Executor)
+		requestParams.SetUploadDataExecutor(executor)
 	}
 	responseHandler := urlResponse{
 		checkRedirect: t.CheckRedirect,
@@ -182,6 +211,7 @@ func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) 
 
 	callback := NewURLRequestCallback(&responseHandler)
 	responseHandler.callback = callback
+	responseHandler.executor = executor
 	urlRequest := NewURLRequest()
 	responseHandler.request = urlRequest
 	cleanupBeforeStart := func(resultErr error) (*http.Response, error) {
@@ -197,16 +227,15 @@ func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) 
 		responseHandler.finishBeforeStart(resultErr)
 		return nil, resultErr
 	}
-	initResult := t.initRequest(urlRequest, t.Engine, request.URL.String(), requestParams, callback, t.Executor)
+	initResult := t.initRequest(urlRequest, engine, request.URL.String(), requestParams, callback, executor)
 	requestParams.Destroy()
 	if initResult != ResultSuccess {
 		resultErr := roundTripperResultError("InitWithParams", initResult)
 		return cleanupBeforeStart(resultErr)
 	}
-	// Callbacks are posted to the executor while Start is still returning on
-	// this goroutine. Hold the same ownership lock that terminal/destroy uses
-	// so a fast terminal callback cannot destroy the request until Start has
-	// completely returned and no further native handle call is possible.
+	// Callbacks may be posted to the executor before Start returns on this
+	// goroutine. Hold the same ownership lock as terminal/destroy so a fast
+	// terminal callback cannot destroy the request under the Start call.
 	responseHandler.access.Lock()
 	startResult := t.startRequest(urlRequest)
 	responseHandler.access.Unlock()
@@ -230,18 +259,24 @@ type urlResponse struct {
 	wg           sync.WaitGroup
 	wgDone       sync.Once
 	request      URLRequest
+	callback     URLRequestCallback
+	executor     Executor
 	response     http.Response
 	err          error
 	roundTripper *RoundTripper // prevent GC from finalizing RoundTripper while request is in progress
 
 	access     sync.Mutex
 	readMu     sync.Mutex
-	terminal   bool
-	callback   URLRequestCallback
 	read       chan int
 	readBuffer Buffer
 	cancel     chan struct{}
 	done       chan struct{}
+	// terminal is set once by the first terminal owner under access. done may
+	// remain open after terminal while the executor runs the final cleanup
+	// task (callback stub release, then finishTerminal). All native Cancel/
+	// Destroy calls must check terminal under access so they never touch the
+	// already-destroyed request.
+	terminal bool
 	// redirectRejected marks a synthetic response returned because
 	// CheckRedirect declined a redirect. Canceling the native request for
 	// teardown must not turn that already-decided response into an error.
@@ -253,10 +288,10 @@ type urlResponse struct {
 // from hanging forever; the caller has already destroyed the request/callback.
 func (r *urlResponse) finishBeforeStart(err error) {
 	r.access.Lock()
-	r.terminal = true
 	if r.err == nil {
 		r.err = err
 	}
+	r.terminal = true
 	r.wgDone.Do(r.wg.Done)
 	select {
 	case <-r.done:
@@ -264,6 +299,17 @@ func (r *urlResponse) finishBeforeStart(err error) {
 		close(r.done)
 	}
 	r.access.Unlock()
+}
+
+// finishTerminal is the final release barrier for normal native terminals.
+// close() first marks terminal and destroys the URLRequest, then invokes this
+// method. Callers wait on done (and RoundTrip on wgDone) only after the
+// request is destroyed. Round11's callback-stub ownership wraps this step in
+// a Runnable on the same executor, destroys the native callback stub after
+// the terminal callback returns, and only then closes done.
+func (r *urlResponse) finishTerminal() {
+	r.wgDone.Do(r.wg.Done)
+	close(r.done)
 }
 
 func (r *urlResponse) monitorContext(ctx context.Context) {
@@ -356,6 +402,7 @@ func (r *urlResponse) Read(p []byte) (n int, err error) {
 	if r.terminal {
 		err = r.err
 		r.access.Unlock()
+		<-r.done
 		return 0, err
 	}
 
@@ -373,15 +420,20 @@ func (r *urlResponse) Read(p []byte) (n int, err error) {
 			r.err = roundTripperResultError("Read", readResult)
 		}
 		resultErr := r.err
+		if !r.terminal {
+			// Keep access held across Cancel. A concurrent terminal owner needs
+			// the same lock before Destroy; thus this cannot race with Destroy
+			// and cannot use a released request. (RoundTripper executors must
+			// dispatch Execute asynchronously, not inline inside Cancel.)
+			r.request.Cancel()
+		}
+		r.access.Unlock()
 		if buffer.ptr != 0 {
 			buffer.Destroy()
 		}
-		// Wait for the true terminal callback after Cancel. close() sees that
-		// r.err is already set, keeps this specific error, and is the only owner
-		// that destroys the URLRequest. Read must not return while that terminal
-		// is still pending or leak the request registry entry.
-		r.request.Cancel()
-		r.access.Unlock()
+		// close() keeps the specific Read error, owns request.Destroy, and
+		// closes done only after the final resource barrier (including the
+		// callback stub once the Common terminal cleanup is attached).
 		<-r.done
 		return 0, resultErr
 	}
@@ -483,8 +535,9 @@ func (r *urlResponse) close(request URLRequest, err error) {
 
 // closeLocked performs the one terminal transition with r.access held and
 // releases that lock before returning. The native request is destroyed first;
-// the native callback stub is destroyed and done closed by a subsequent task
-// owned by the same serial executor, after the terminal callback has returned.
+// the native callback stub is destroyed and the final wg/done signals are
+// published by a subsequent task on the same serial executor, after this
+// callback has returned to native code.
 func (r *urlResponse) closeLocked(request URLRequest, err error) {
 	if r.terminal {
 		r.access.Unlock()
@@ -496,22 +549,20 @@ func (r *urlResponse) closeLocked(request URLRequest, err error) {
 		r.err = err
 	}
 
-	r.wgDone.Do(r.wg.Done)
-	request.Destroy()
+	r.roundTripper.destroyRequest(request)
 	callback := r.callback
-	executor := r.roundTripper.Executor
+	executor := r.executor
 	r.access.Unlock()
 
 	// The terminal callback is still on the native URLRequestCallbackStub's
-	// stack. Destroy that stub only from a subsequent task on the same serial
-	// executor; the handler returns and the callback wrapper retires its Go
-	// registration before this task can run. Closing done here, after both
-	// native objects are released, makes <-done mean resources are returned.
+	// stack. Destroy that stub only from a following task on the same serial
+	// executor. finishTerminal (including closing done) runs after the native
+	// callback stub has been released, so <-done means all request resources
+	// have been returned. Executor.Execute must queue asynchronously; running
+	// the task inline would violate Cronet's Executor contract and recurse.
 	cleanup := NewRunnable(func(Runnable) {
 		callback.Destroy()
-		r.access.Lock()
-		close(r.done)
-		r.access.Unlock()
+		r.finishTerminal()
 	})
 	executor.Execute(cleanup)
 }

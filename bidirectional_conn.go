@@ -508,15 +508,19 @@ func (c *bidirectionalHandler) OnStreamReady(stream BidirectionalStream) {
 }
 
 func (c *bidirectionalHandler) OnResponseHeadersReceived(stream BidirectionalStream, headers map[string]string, negotiatedProtocol string) {
+	// Snapshot every field read by the asynchronous logger BEFORE publishing
+	// headers through close(handshake). WaitForHeaders returns that map to the
+	// caller, who may mutate it immediately; reading headers[":status"] after
+	// the close would race with the new owner of the map.
+	logger := c.logger
+	ctx := c.ctx
+	status := headers[":status"]
 	c.headers = headers
 	c.handshakeOnce.Do(func() { close(c.handshake) })
 	// Native stream callbacks run on Chromium's network thread. User loggers
 	// are dispatched off that thread for the same ownership reason as the
 	// terminal callbacks below: a logger must not be able to call Close while
 	// the network thread is still inside an engine callback.
-	logger := c.logger
-	ctx := c.ctx
-	status := headers[":status"]
 	go logger.DebugContext(ctx, "response received, protocol: ", negotiatedProtocol, ", status: ", status)
 }
 
