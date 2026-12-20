@@ -36,6 +36,7 @@ type roundTripperTestHooks struct {
 	afterDefaultInit    func()
 	destroyRequest      func(URLRequest)
 	beforeCleanupSubmit func()
+	contextCancelSeen   func(error)
 }
 
 // roundTripperExecutorQueue serializes callbacks for the executor owned by a
@@ -253,7 +254,7 @@ func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) 
 	go responseHandler.monitorContext(request.Context())
 	responseHandler.wg.Wait()
 	responseHandler.access.Lock()
-	resultErr := responseHandler.err
+	resultErr := responseHandler.resultErr
 	responseHandler.access.Unlock()
 	return &responseHandler.response, resultErr
 }
@@ -287,6 +288,12 @@ type urlResponse struct {
 	// CheckRedirect declined a redirect. Canceling the native request for
 	// teardown must not turn that already-decided response into an error.
 	redirectRejected bool
+	// resultDecided freezes RoundTrip's outcome. The first of response headers,
+	// rejected redirect, terminal failure, or context cancellation decides it.
+	// Context cancellation after a successful/rejected response still cancels
+	// body reads, but it must not rewrite the result RoundTrip will return.
+	resultDecided bool
+	resultErr     error
 }
 
 // finishBeforeStart records a synchronous Init/Start failure before any
@@ -297,6 +304,8 @@ func (r *urlResponse) finishBeforeStart(err error) {
 	if r.err == nil {
 		r.err = err
 	}
+	r.resultDecided = true
+	r.resultErr = r.err
 	r.terminal = true
 	r.wgDone.Do(r.wg.Done)
 	select {
@@ -326,11 +335,51 @@ func (r *urlResponse) monitorContext(ctx context.Context) {
 	case <-r.cancel:
 	case <-r.done:
 	case <-ctx.Done():
+		var contextCancelSeen func(error)
+		if hooks := r.roundTripper.testHooks; hooks != nil {
+			contextCancelSeen = hooks.contextCancelSeen
+		}
+		cancelErr := ctx.Err()
 		r.access.Lock()
+		if r.terminal {
+			r.access.Unlock()
+			if contextCancelSeen != nil {
+				contextCancelSeen(cancelErr)
+			}
+			return
+		}
+		if !r.resultDecided {
+			if r.err == nil {
+				r.err = cancelErr
+			}
+			r.resultDecided = true
+			r.resultErr = r.err
+			r.access.Unlock()
+			if contextCancelSeen != nil {
+				contextCancelSeen(cancelErr)
+			}
+			r.Close()
+			return
+		}
+		if r.redirectRejected {
+			// The synthetic redirect response is already the decided result.
+			// Cancel() was requested by OnRedirectReceived; teardown is in
+			// progress and must finish with a nil RoundTrip error.
+			r.access.Unlock()
+			if contextCancelSeen != nil {
+				contextCancelSeen(cancelErr)
+			}
+			return
+		}
+		// Response headers were already delivered to RoundTrip. Cancellation
+		// now belongs to body reads only; do not alter the frozen result.
 		if r.err == nil {
-			r.err = ctx.Err()
+			r.err = cancelErr
 		}
 		r.access.Unlock()
+		if contextCancelSeen != nil {
+			contextCancelSeen(cancelErr)
+		}
 		r.Close()
 	}
 }
@@ -351,6 +400,10 @@ func (r *urlResponse) OnRedirectReceived(self URLRequestCallback, request URLReq
 		}
 		r.response.Body = io.NopCloser(io.MultiReader())
 		r.redirectRejected = true
+		if !r.resultDecided {
+			r.resultDecided = true
+			r.resultErr = nil
+		}
 		request.Cancel()
 		r.access.Unlock()
 		// Do not release RoundTrip here. Cancel posts the native terminal
@@ -377,6 +430,20 @@ func (r *urlResponse) OnRedirectReceived(self URLRequestCallback, request URLReq
 }
 
 func (r *urlResponse) OnResponseStarted(self URLRequestCallback, request URLRequest, info URLResponseInfo) {
+	r.access.Lock()
+	defer r.access.Unlock()
+	if r.terminal || r.redirectRejected {
+		return
+	}
+	if r.resultDecided && r.resultErr != nil {
+		// Context cancellation won before response headers; the terminal
+		// finishTerminal path will wake RoundTrip with that error.
+		return
+	}
+	if !r.resultDecided {
+		r.resultDecided = true
+		r.resultErr = nil
+	}
 	r.response.Status = info.StatusText()
 	r.response.StatusCode = info.StatusCode()
 	headerLen := info.HeaderSize()
@@ -635,6 +702,10 @@ func (r *urlResponse) closeLocked(request URLRequest, err error) {
 
 	if r.err == nil && !r.redirectRejected {
 		r.err = err
+	}
+	if !r.resultDecided {
+		r.resultDecided = true
+		r.resultErr = r.err
 	}
 
 	r.roundTripper.destroyRequest(request)
