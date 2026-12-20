@@ -203,7 +203,13 @@ func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) 
 		resultErr := roundTripperResultError("InitWithParams", initResult)
 		return cleanupBeforeStart(resultErr)
 	}
+	// Callbacks are posted to the executor while Start is still returning on
+	// this goroutine. Hold the same ownership lock that terminal/destroy uses
+	// so a fast terminal callback cannot destroy the request until Start has
+	// completely returned and no further native handle call is possible.
+	responseHandler.access.Lock()
 	startResult := t.startRequest(urlRequest)
+	responseHandler.access.Unlock()
 	if startResult != ResultSuccess {
 		resultErr := roundTripperResultError("Start", startResult)
 		return cleanupBeforeStart(resultErr)
