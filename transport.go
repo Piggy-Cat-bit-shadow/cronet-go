@@ -29,12 +29,13 @@ type RoundTripper struct {
 // roundTripperTestHooks are unexported deterministic failure seams. Production
 // RoundTripper leaves testHooks nil and calls the native methods directly.
 type roundTripperTestHooks struct {
-	initRequest      func(URLRequest, Engine, string, URLRequestParams, URLRequestCallback, Executor) Result
-	startRequest     func(URLRequest) Result
-	readRequest      func(URLRequest, Buffer) Result
-	newBuffer        func([]byte) Buffer
-	afterDefaultInit func()
-	destroyRequest   func(URLRequest)
+	initRequest         func(URLRequest, Engine, string, URLRequestParams, URLRequestCallback, Executor) Result
+	startRequest        func(URLRequest) Result
+	readRequest         func(URLRequest, Buffer) Result
+	newBuffer           func([]byte) Buffer
+	afterDefaultInit    func()
+	destroyRequest      func(URLRequest)
+	beforeCleanupSubmit func()
 }
 
 // roundTripperExecutorQueue serializes callbacks for the executor owned by a
@@ -352,7 +353,12 @@ func (r *urlResponse) OnRedirectReceived(self URLRequestCallback, request URLReq
 		r.redirectRejected = true
 		request.Cancel()
 		r.access.Unlock()
-		r.wgDone.Do(r.wg.Done)
+		// Do not release RoundTrip here. Cancel posts the native terminal
+		// callback; finishTerminal (after callback-stub cleanup and after the
+		// executor Execute call returned) performs the single wgDone+close(done).
+		// The returned 3xx response therefore means the request callback and
+		// native objects have been fully owned/released; redirectRejected keeps
+		// the recorded err nil so RoundTrip returns the response, not an error.
 		return
 	}
 	r.access.Lock()
@@ -386,6 +392,12 @@ func (r *urlResponse) OnResponseStarted(self URLRequestCallback, request URLRequ
 }
 
 func (r *urlResponse) Read(p []byte) (n int, err error) {
+	if len(p) == 0 {
+		// Zero-length Read must not submit a zero-size Buffer to native: that
+		// would satisfy the request with an empty terminal and silently
+		// truncate the response body. Go's io.Reader permits (0,nil) here.
+		return 0, nil
+	}
 	r.readMu.Lock()
 	defer r.readMu.Unlock()
 
@@ -419,6 +431,34 @@ func (r *urlResponse) Read(p []byte) (n int, err error) {
 	}
 
 	buffer := r.roundTripper.newReadBuffer(p)
+	allocationOK := buffer.ptr != 0
+	var bufferSize int64
+	if allocationOK {
+		bufferSize = buffer.Size()
+	}
+	if !allocationOK || bufferSize != int64(len(p)) {
+		// InitWithAlloc returns void. A failed allocation leaves a live Buffer
+		// with Size()==0; submitting it would be accepted by native Read and
+		// end the body with an empty success. Reject before request.Read and
+		// tear down both objects explicitly: local Buffer here, request via
+		// Cancel -> real terminal -> closeLocked destroys it once.
+		r.readTarget = nil
+		r.readBuffer = Buffer{}
+		allocationErr := fmt.Errorf("cronet: RoundTripper read buffer allocation failed: want %d bytes, got %d", len(p), bufferSize)
+		if r.err == nil {
+			r.err = allocationErr
+		}
+		resultErr := r.err
+		if !r.terminal {
+			r.request.Cancel()
+		}
+		r.access.Unlock()
+		if buffer.ptr != 0 {
+			buffer.Destroy()
+		}
+		<-r.done
+		return 0, resultErr
+	}
 	r.readBuffer = buffer
 	r.readTarget = p
 	readResult := r.roundTripper.readRequest(r.request, buffer)
@@ -600,6 +640,11 @@ func (r *urlResponse) closeLocked(request URLRequest, err error) {
 	r.roundTripper.destroyRequest(request)
 	callback := r.callback
 	executor := r.executor
+	submitReturned := make(chan struct{})
+	var beforeCleanupSubmit func()
+	if hooks := r.roundTripper.testHooks; hooks != nil {
+		beforeCleanupSubmit = hooks.beforeCleanupSubmit
+	}
 	r.access.Unlock()
 
 	// The terminal callback is still on the native URLRequestCallbackStub's
@@ -609,6 +654,12 @@ func (r *urlResponse) closeLocked(request URLRequest, err error) {
 	// have been returned. Executor.Execute must queue asynchronously; running
 	// the task inline would violate Cronet's Executor contract and recurse.
 	cleanup := NewRunnable(func(Runnable) {
+		// The submission goroutine may still be inside the native
+		// Executor.Execute call after the task became runnable. Do not publish
+		// the final release signal (or destroy callback) until that call has
+		// actually returned. Submitting from a goroutine remains necessary so
+		// an unbuffered/full serial executor cannot deadlock its own worker.
+		<-submitReturned
 		callback.Destroy()
 		r.finishTerminal()
 	})
@@ -621,7 +672,11 @@ func (r *urlResponse) closeLocked(request URLRequest, err error) {
 	// cannot run until the terminal callback has returned to native and its
 	// Runnable has finished; the FIFO executor is the callback-return gate.
 	go func() {
+		if beforeCleanupSubmit != nil {
+			beforeCleanupSubmit()
+		}
 		executor.Execute(cleanup)
+		close(submitReturned)
 	}()
 }
 

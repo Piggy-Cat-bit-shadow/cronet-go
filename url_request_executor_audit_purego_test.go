@@ -227,10 +227,24 @@ func TestRequestExecutorAuditRejectedRedirectFinishesRequest(t *testing.T) {
 	}
 	urlRequestCallbackAccess.RUnlock()
 
+	var handler *urlResponse
+	var callbackPtr uintptr
 	transport := &RoundTripper{
 		Engine:   engine,
 		Executor: executor,
 		CheckRedirect: func(string) bool {
+			// The rejected redirect now waits for the single terminal cleanup
+			// before RoundTrip returns, so the callback has already left the Go
+			// registry by then. Capture the handler while the redirect callback
+			// is still live to inspect that same handler afterwards.
+			urlRequestCallbackAccess.RLock()
+			for ptr, entry := range urlRequestCallbackMap {
+				if _, existed := before[ptr]; !existed {
+					handler, _ = entry.handler.(*urlResponse)
+					callbackPtr = ptr
+				}
+			}
+			urlRequestCallbackAccess.RUnlock()
 			return false
 		},
 	}
@@ -246,16 +260,6 @@ func TestRequestExecutorAuditRejectedRedirectFinishesRequest(t *testing.T) {
 		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusFound)
 	}
 
-	var handler *urlResponse
-	var callbackPtr uintptr
-	urlRequestCallbackAccess.RLock()
-	for ptr, entry := range urlRequestCallbackMap {
-		if _, existed := before[ptr]; !existed {
-			handler, _ = entry.handler.(*urlResponse)
-			callbackPtr = ptr
-		}
-	}
-	urlRequestCallbackAccess.RUnlock()
 	if handler == nil {
 		t.Fatal("could not locate the request callback handler")
 	}
