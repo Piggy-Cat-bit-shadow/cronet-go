@@ -14,9 +14,22 @@ func TestRound9DNSServerOverrideRejectsEntriesNativeSilentlyDrops(t *testing.T) 
 		"127.0.0.1:notaport",
 		"127.0.0.1:65536",
 		"127.0.0.1:",
+		"1.1.1.1:+53",
+		"1.1.1.1:-0",
+		"1.1.1.1: 53",
+		"1.1.1.1:53 ",
+		"1.1.1.1:0x35",
+		"1.1.1.1:５３",
+		"1.1.1.1:٥٣",
+		"1.1.1.1:00000065536",
+		"127.0.0.1:00000000000000000000000000000000065536",
 		"[::1",
 		"[::1]junk",
 		"[::1]:",
+		"::1",
+		"2001:db8::1",
+		"[::ffff:127.1]",
+		"0177.08.0.1",
 		"fe80::1%eth0",
 		"127.0.0.1:53:54",
 	} {
@@ -44,10 +57,17 @@ func TestRound9DNSServerOverrideAcceptsNativeSpellings(t *testing.T) {
 	nameservers := []string{
 		"127.0.0.1",
 		"127.0.0.1:53",
-		"::1",
 		"[::1]",
 		"[::1]:5353",
-		"2001:db8::1",
+		"127.1",
+		"0x7f000001",
+		"0177.0.0.1",
+		"127.0.0.1.",
+		"127.0.0.1:00053",
+		"127.0.0.1:000000000000000000000053",
+		"127.0.0.1:0000",
+		"[::ffff:192.168.0.1]",
+		"[::ffff:0177.0.0.1]",
 	}
 	params := NewEngineParams()
 	defer params.Destroy()
@@ -76,6 +96,51 @@ func TestRound9DNSServerOverrideAcceptsNativeSpellings(t *testing.T) {
 	}
 	if strings.Contains(params.ExperimentalOptions(), "DnsServerOverride") {
 		t.Fatalf("an empty nameserver list must remove the override: %s", params.ExperimentalOptions())
+	}
+}
+
+func TestRound9DNSPortGrammarMirrorsNativeDoParsePort(t *testing.T) {
+	accepted := map[string]int{
+		"0":                          0,
+		"0000":                       0,
+		"53":                         53,
+		"00053":                      53,
+		"00000000000000000000000053": 53,
+		"65535":                      65535,
+		"00000065535":                65535,
+	}
+	for port, want := range accepted {
+		got, ok := parseNativeDNSPort(port)
+		if !ok || got != want {
+			t.Errorf("parseNativeDNSPort(%q) = %d, %v; want %d, true", port, got, ok, want)
+		}
+	}
+	for _, port := range []string{
+		"", "+53", "-0", "-1", " 53", "53 ", "0x35", "５３", "٥٣",
+		"65536", "00000065536", "00000000000000000000000000000000065536",
+	} {
+		if _, ok := parseNativeDNSPort(port); ok {
+			t.Errorf("parseNativeDNSPort(%q) accepted a spelling url::DoParsePort rejects", port)
+		}
+	}
+}
+
+func TestRound9DNSIPv4LiteralGrammarMirrorsNativeURLParser(t *testing.T) {
+	for _, host := range []string{
+		"127.0.0.1", "127.1", "0x7f000001", "0X7F000001", "0177.0.0.1", "127.0.0.1.",
+		"1", "0xffffffff", "0377.0377.0377.0377",
+	} {
+		if !isNativeIPv4Literal(host) {
+			t.Errorf("isNativeIPv4Literal(%q) rejected a literal Chromium accepts", host)
+		}
+	}
+	for _, host := range []string{
+		"", ".", "127.0.0.256", "127.0.0.1..", "127..0.1", "127.0.0.1.5",
+		"0177.08.0.1", "1e2", "0xg", "127.0.0.1 ", "+127.0.0.1", "127.0.0.1:53",
+	} {
+		if isNativeIPv4Literal(host) {
+			t.Errorf("isNativeIPv4Literal(%q) accepted a literal Chromium rejects", host)
+		}
 	}
 }
 
