@@ -728,3 +728,83 @@ func TestNaiveBuildWorkflowCannotAutoPublishWideProfile(t *testing.T) {
 		t.Error("the controlled jiejiebox publish job must not create GitHub Releases")
 	}
 }
+
+func TestDarwinWorkflowPrefersAppleSiliconAndNeverInstallsHomebrewBuildTools(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "naive-build.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	dispatchStart := strings.Index(text, "\n  workflow_dispatch:\n")
+	dispatchEnd := strings.Index(text[dispatchStart:], "\n  push:\n")
+	if dispatchStart < 0 || dispatchEnd < 0 {
+		t.Fatal("cannot find workflow_dispatch inputs block")
+	}
+	inputs := text[dispatchStart : dispatchStart+dispatchEnd]
+	for _, required := range []string{
+		"      macos_runner:\n",
+		"        type: choice\n",
+		"        options: [macos-15, macos-15-intel]",
+		"        default: macos-15",
+		"        options: [main, jiejiebox, full]",
+	} {
+		if !strings.Contains(inputs, required) {
+			t.Errorf("workflow inputs missing %q", required)
+		}
+	}
+	darwinStart := strings.Index(text, "\n  darwin:\n")
+	darwinEndRelative := strings.Index(text[darwinStart:], "\n  windows:\n")
+	if darwinStart < 0 || darwinEndRelative < 0 {
+		t.Fatal("cannot find darwin job block")
+	}
+	darwin := text[darwinStart : darwinStart+darwinEndRelative]
+	for _, required := range []string{
+		"runs-on: ${{ inputs.macos_runner || 'macos-15' }}",
+		"timeout-minutes: 5",
+		"HOMEBREW_NO_AUTO_UPDATE",
+		"if ! command -v ninja >/dev/null 2>&1; then",
+		"if command -v ccache >/dev/null 2>&1; then",
+		"ccache is unavailable on this runner; continuing without optional compiler cache",
+		"Chromium Clang and GN come from naiveproxy/src/get-clang.sh",
+		"ccache -s || true",
+	} {
+		if !strings.Contains(darwin, required) {
+			t.Errorf("darwin job missing bounded/no-brew tool policy %q", required)
+		}
+	}
+	for _, forbidden := range []string{"runs-on: macos-15-intel", "runs-on: macos-15\n", "|| brew install", "command -v ccache || brew"} {
+		if strings.Contains(darwin, forbidden) {
+			t.Errorf("darwin job still contains forced/legacy tool path %q", forbidden)
+		}
+	}
+	for _, line := range strings.Split(darwin, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "brew install") {
+			t.Errorf("darwin job must not install Homebrew packages: %q", strings.TrimSpace(line))
+		}
+	}
+
+	// jiejiebox must build only the five consumed native targets. linux is
+	// gated off below; its matrix entry is inert for this profile.
+	profileStart := strings.Index(text, "elif [ \"$profile\" = jiejiebox ]; then")
+	profileEnd := strings.Index(text[profileStart:], "else\n            echo 'linux=")
+	if profileStart < 0 || profileEnd < 0 {
+		t.Fatal("cannot find jiejiebox matrix block")
+	}
+	jiejiebox := text[profileStart : profileStart+profileEnd]
+	for _, required := range []string{
+		`windows={"arch":["amd64"]}`,
+		`android={"include":[{"arch":"arm64","cc":"aarch64-linux-android23-clang"},{"arch":"amd64","cc":"x86_64-linux-android23-clang"}]}`,
+		`darwin={"include":[{"target":"darwin/arm64","name":"darwin-arm64"},{"target":"ios/arm64","name":"ios-arm64"}]}`,
+	} {
+		if !strings.Contains(jiejiebox, required) {
+			t.Errorf("jiejiebox matrix missing %q", required)
+		}
+	}
+	if strings.Contains(jiejiebox, `"target":"darwin/amd64"`) || strings.Contains(jiejiebox, `"target":"ios/amd64"`) || strings.Contains(jiejiebox, `"target":"tvos/`) {
+		t.Error("jiejiebox Darwin matrix must contain only darwin/arm64 and ios/arm64")
+	}
+	linuxStart := strings.Index(text, "\n  linux:\n")
+	if linuxStart < 0 || !strings.Contains(text[linuxStart:linuxStart+300], "if: needs.plan.outputs.profile != 'jiejiebox'") {
+		t.Error("the linux build job must remain skipped for the controlled jiejiebox profile")
+	}
+}

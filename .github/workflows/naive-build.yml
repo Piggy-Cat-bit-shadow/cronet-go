@@ -21,6 +21,11 @@ on:
         type: string
         required: false
         default: ''
+      macos_runner:
+        description: 'macOS runner for the ARM64 Darwin/iOS jobs. Prefer macos-15 (Apple Silicon); macos-15-intel is only a capacity fallback and never installs Homebrew build tools.'
+        type: choice
+        options: [macos-15, macos-15-intel]
+        default: macos-15
   push:
     branches: [main, dev]
   pull_request:
@@ -226,18 +231,11 @@ jobs:
   darwin:
     needs: plan
     if: needs.plan.outputs.profile != 'jiejiebox' || needs.plan.outputs.reuse != 'true'
-    # The owner's Mac, not the hosted image: `macos-26` was not being assigned (the two darwin
-    # legs sat queued while every other target finished), and these are the only targets that need
-    # a Mac. Both matrix legs share this one self-hosted slot and therefore run one after the
-    # other - the machine is 8 GB and two concurrent Chromium builds would swap.
-    #
-    # The security boundary is NOT in this file: a fork pull request can rewrite a workflow, so any
-    # `if:`/label guard here is bypassable. What holds is the repository's fork-PR approval policy
-    # ("Require approval for all external contributors") plus the fact that the only collaborator
-    # is the owner - so nothing from a fork runs until a human with write access approves it.
-    # 2026-12-17: the owner's self-hosted Mac became unreliable (upload stalled / queue stalled);
-    # switch to GitHub-hosted macOS runner. Repo is public, so hosted macOS minutes are available.
-    runs-on: macos-15-intel
+    # Both targets (darwin/arm64 and ios/arm64) are ARM64. Prefer the Apple Silicon
+    # macos-15 runner; macos-15-intel is a manual capacity fallback only. The
+    # install step below never invokes Homebrew: on Intel its bottles may build
+    # LLVM/Rust from source for hours before Chromium even starts.
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.darwin) }}
@@ -267,11 +265,27 @@ jobs:
           path: ~/Library/Caches/ccache
           key: ccache-darwin-${{ matrix.name }}-${{ steps.chromium.outputs.version }}
           restore-keys: ccache-darwin-${{ matrix.name }}-
-      - name: Install tools
+      - name: Check macOS tools without Homebrew source installs
         if: steps.build-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 5
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          command -v ninja >/dev/null 2>&1 || brew install ninja
-          command -v ccache >/dev/null 2>&1 || brew install ccache || echo 'ccache unavailable; build continues without it'
+          set -euo pipefail
+          echo "macOS runner: $(uname -s) $(uname -m)"
+          if ! command -v ninja >/dev/null 2>&1; then
+            echo "::error::ninja is required and missing on this runner; refusing brew install because it may compile LLVM/Rust from source" >&2
+            exit 1
+          fi
+          echo "ninja: $(command -v ninja) $(ninja --version)"
+          if command -v ccache >/dev/null 2>&1; then
+            echo "ccache: $(command -v ccache) $(ccache --version | head -n 2 | tr '\n' ' ')"
+            echo "ccache is available; the build will use it as an optional cache"
+          else
+            echo "::notice::ccache is unavailable on this runner; continuing without optional compiler cache"
+          fi
+          echo "Chromium Clang and GN come from naiveproxy/src/get-clang.sh during the build, not Homebrew"
       - name: Reset ccache stats
         if: steps.build-cache.outputs.cache-hit != 'true'
         run: ccache -z || true
@@ -280,7 +294,7 @@ jobs:
         run: go run ./cmd/build-naive --target=${{ matrix.target }} build
       - name: Show ccache stats
         if: steps.build-cache.outputs.cache-hit != 'true'
-        run: ccache -s
+        run: ccache -s || true
       - name: Package
         run: |
           go run ./cmd/build-naive --target=${{ matrix.target }} package --local
