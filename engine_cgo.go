@@ -62,6 +62,31 @@ func releaseDialerContextCell(token uintptr) {
 	}
 }
 
+// releaseIdleRegistrationIfNoDialer handles pre-Start removal of the last
+// custom dialer. With no custom dialer at StartWithParams the native contract
+// never invokes the idle callback; clear that registration before it can hold
+// a stale C cell, then leave the cell for Engine.Destroy to free. If another
+// dialer remains, keep both the idle registration and the cell untouched.
+func (e Engine) releaseIdleRegistrationIfNoDialer(token uintptr) {
+	dialerAccess.RLock()
+	_, hasTCP := dialerMap[token]
+	dialerAccess.RUnlock()
+	udpDialerAccess.RLock()
+	_, hasUDP := udpDialerMap[token]
+	udpDialerAccess.RUnlock()
+	if hasTCP || hasUDP {
+		return
+	}
+	if _, ok := dialerIdleRegistered.Load(token); !ok {
+		return
+	}
+	if clearDialerIdleCallbackCgo(unsafe.Pointer(e.ptr)) {
+		dialerIdleRegistered.Delete(token)
+		// Do not free the cell here: Engine.Destroy sees no registered idle
+		// callback and frees the cell after the native engine is destroyed.
+	}
+}
+
 //export cronetDialerCallback
 func cronetDialerCallback(context unsafe.Pointer, address *C.char, port C.uint16_t) C.intptr_t {
 	dialerAccess.RLock()
@@ -276,9 +301,11 @@ func (e Engine) SetDialer(dialer Dialer) {
 	if dialer == nil {
 		C.Cronet_Engine_SetDialer(C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)), nil, nil)
 		if context, ok := engineDialerContexts.Load(e.ptr); ok {
+			token := context.(uintptr)
 			dialerAccess.Lock()
-			delete(dialerMap, context.(uintptr))
+			delete(dialerMap, token)
 			dialerAccess.Unlock()
+			e.releaseIdleRegistrationIfNoDialer(token)
 		}
 		return
 	}
@@ -306,9 +333,11 @@ func (e Engine) SetUDPDialer(dialer UDPDialer) {
 	if dialer == nil {
 		C.Cronet_Engine_SetUdpDialer(C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)), nil, nil, nil)
 		if context, ok := engineDialerContexts.Load(e.ptr); ok {
+			token := context.(uintptr)
 			udpDialerAccess.Lock()
-			delete(udpDialerMap, context.(uintptr))
+			delete(udpDialerMap, token)
 			udpDialerAccess.Unlock()
+			e.releaseIdleRegistrationIfNoDialer(token)
 		}
 		return
 	}

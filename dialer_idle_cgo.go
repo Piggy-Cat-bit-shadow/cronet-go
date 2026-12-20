@@ -14,6 +14,9 @@ extern void cronetDialerIdleCallback(void* context);
 static int cronetSetDialerIdleCallback(void* engine, void* context) {
 	return 0;
 }
+static int cronetClearDialerIdleCallback(void* engine) {
+	return 0;
+}
 #elif defined(__APPLE__)
 extern void Cronet_Engine_SetDialerIdleCallback(
     void* engine,
@@ -24,6 +27,13 @@ static int cronetSetDialerIdleCallback(void* engine, void* context) {
 		return 0;
 	}
 	Cronet_Engine_SetDialerIdleCallback(engine, cronetDialerIdleCallback, context);
+	return 1;
+}
+static int cronetClearDialerIdleCallback(void* engine) {
+	if (Cronet_Engine_SetDialerIdleCallback == NULL) {
+		return 0;
+	}
+	Cronet_Engine_SetDialerIdleCallback(engine, NULL, NULL);
 	return 1;
 }
 #else
@@ -38,6 +48,13 @@ static int cronetSetDialerIdleCallback(void* engine, void* context) {
 	Cronet_Engine_SetDialerIdleCallback(engine, cronetDialerIdleCallback, context);
 	return 1;
 }
+static int cronetClearDialerIdleCallback(void* engine) {
+	if (Cronet_Engine_SetDialerIdleCallback == NULL) {
+		return 0;
+	}
+	Cronet_Engine_SetDialerIdleCallback(engine, NULL, NULL);
+	return 1;
+}
 #endif
 */
 import "C"
@@ -49,4 +66,8 @@ import "unsafe"
 // legacy blocking-wait contract. Returning false means "stay legacy".
 func setDialerIdleCallbackCgo(engine, context unsafe.Pointer) bool {
 	return C.cronetSetDialerIdleCallback(engine, context) != 0
+}
+
+func clearDialerIdleCallbackCgo(engine unsafe.Pointer) bool {
+	return C.cronetClearDialerIdleCallback(engine) != 0
 }
