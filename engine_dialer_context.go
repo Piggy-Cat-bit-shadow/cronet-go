@@ -36,3 +36,20 @@ func releaseDialerContext(ptr uintptr) (uintptr, bool) {
 	}
 	return value.(uintptr), true
 }
+
+// unregisterEngineDialers removes this engine generation's dialer entries.
+// It MUST run before the native engine address is freed: once the address is
+// reusable, a new Engine may register its own (fresh-token) dialer there and a
+// later pointer-keyed cleanup would delete the new engine's entries.
+func unregisterEngineDialers(ptr uintptr) {
+	context, ok := releaseDialerContext(ptr)
+	if !ok {
+		return
+	}
+	dialerAccess.Lock()
+	delete(dialerMap, context)
+	dialerAccess.Unlock()
+	udpDialerAccess.Lock()
+	delete(udpDialerMap, context)
+	udpDialerAccess.Unlock()
+}

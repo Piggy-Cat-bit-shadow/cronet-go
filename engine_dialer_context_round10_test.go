@@ -27,3 +27,66 @@ func TestAuditDialerContextTokensAreNeverReused(t *testing.T) {
 	releaseDialerContext(fakeEngine1)
 	releaseDialerContext(fakeEngine2)
 }
+
+// TestAuditDialerGenerationsInterleave exercises the ordering required by
+// Engine.Destroy: unregister the old generation's token/maps before the native
+// address can be reused, then a new engine at the same address registers with
+// a fresh token, and the old token's cleanup cannot remove the new entries.
+func TestAuditDialerGenerationsInterleave(t *testing.T) {
+	const enginePtr = uintptr(0x6a17d040)
+	oldDialer := Dialer(func(string, uint16) int { return -1 })
+	oldUDPDialer := UDPDialer(func(string, uint16) (int, string, uint16, func()) {
+		return -1, "", 0, nil
+	})
+	newDialer := Dialer(func(string, uint16) int { return -2 })
+	newUDPDialer := UDPDialer(func(string, uint16) (int, string, uint16, func()) {
+		return -2, "", 0, nil
+	})
+
+	oldToken := dialerContextForEngine(enginePtr)
+	dialerAccess.Lock()
+	dialerMap[oldToken] = oldDialer
+	dialerAccess.Unlock()
+	udpDialerAccess.Lock()
+	udpDialerMap[oldToken] = oldUDPDialer
+	udpDialerAccess.Unlock()
+
+	// First engine Destroy begins: its generation is removed before the native
+	// address is released.
+	unregisterEngineDialers(enginePtr)
+	if _, ok := dialerMap[oldToken]; ok {
+		t.Fatal("old TCP dialer entry survived unregister")
+	}
+	if _, ok := udpDialerMap[oldToken]; ok {
+		t.Fatal("old UDP dialer entry survived unregister")
+	}
+
+	// The native allocator reuses the address for engine B and registers its
+	// dialer with a fresh token. Nothing the old generation does may touch it.
+	newToken := dialerContextForEngine(enginePtr)
+	if newToken == oldToken {
+		t.Fatal("new engine at the reused address received the old token")
+	}
+	dialerAccess.Lock()
+	dialerMap[newToken] = newDialer
+	dialerAccess.Unlock()
+	udpDialerAccess.Lock()
+	udpDialerMap[newToken] = newUDPDialer
+	udpDialerAccess.Unlock()
+
+	if _, ok := dialerMap[newToken]; !ok {
+		t.Fatal("new TCP dialer entry missing")
+	}
+	if _, ok := udpDialerMap[newToken]; !ok {
+		t.Fatal("new UDP dialer entry missing")
+	}
+
+	// Cleanup of engine B (a separate generation) removes only B's entries.
+	unregisterEngineDialers(enginePtr)
+	if _, ok := dialerMap[newToken]; ok {
+		t.Fatal("new TCP dialer entry survived its own unregister")
+	}
+	if _, ok := udpDialerMap[newToken]; ok {
+		t.Fatal("new UDP dialer entry survived its own unregister")
+	}
+}

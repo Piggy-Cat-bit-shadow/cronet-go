@@ -70,15 +70,11 @@ func NewEngine() Engine {
 }
 
 func (e Engine) Destroy() {
+	// Unregister this generation's dialer entries before the native address
+	// can be reused by a new Engine. Never clean up pointer-keyed state after
+	// EngineDestroy: another engine may already own that address.
+	unregisterEngineDialers(e.ptr)
 	C.Cronet_Engine_Destroy(C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)))
-	if context, ok := releaseDialerContext(e.ptr); ok {
-		dialerAccess.Lock()
-		delete(dialerMap, context)
-		dialerAccess.Unlock()
-		udpDialerAccess.Lock()
-		delete(udpDialerMap, context)
-		udpDialerAccess.Unlock()
-	}
 }
 
 // StartWithParams starts Engine using given |params|. The engine must be started once
