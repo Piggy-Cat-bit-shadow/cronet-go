@@ -37,7 +37,9 @@ func runnableRunCallback(self uintptr) uintptr {
 	entry.runFunc(Runnable{self})
 	// Run is one-shot - safe to cleanup
 	runnableAccess.Lock()
-	delete(runnableMap, self)
+	if runnableMap[self] == entry {
+		delete(runnableMap, self)
+	}
 	runnableAccess.Unlock()
 	return 0
 }
@@ -55,11 +57,12 @@ func NewRunnable(runFunc RunnableRunFunc) Runnable {
 }
 
 func (r Runnable) Destroy() {
-	runnableAccess.RLock()
+	runnableAccess.Lock()
 	entry := runnableMap[r.ptr]
-	runnableAccess.RUnlock()
 	if entry != nil {
 		entry.destroyed.Store(true)
+		delete(runnableMap, r.ptr)
 	}
+	runnableAccess.Unlock()
 	cronet.RunnableDestroy(r.ptr)
 }

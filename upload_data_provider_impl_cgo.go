@@ -49,23 +49,29 @@ func NewUploadDataProvider(handler UploadDataProviderHandler) UploadDataProvider
 }
 
 func (p UploadDataProvider) Destroy() {
-	uploadDataAccess.RLock()
+	uploadDataAccess.Lock()
 	entry := uploadDataProviderMap[p.ptr]
-	uploadDataAccess.RUnlock()
 	if entry != nil {
 		entry.destroyed.Store(true)
+		delete(uploadDataProviderMap, p.ptr)
 	}
+	uploadDataAccess.Unlock()
 	C.Cronet_UploadDataProvider_Destroy(C.Cronet_UploadDataProviderPtr(unsafe.Pointer(p.ptr)))
 }
 
-func instanceOfUploadDataProvider(self C.Cronet_UploadDataProviderPtr) UploadDataProviderHandler {
+func lookupUploadDataProvider(self C.Cronet_UploadDataProviderPtr) (*uploadDataProviderEntry, UploadDataProviderHandler) {
 	uploadDataAccess.RLock()
 	defer uploadDataAccess.RUnlock()
 	entry := uploadDataProviderMap[uintptr(unsafe.Pointer(self))]
 	if entry == nil || entry.destroyed.Load() {
-		return nil
+		return nil, nil
 	}
-	return entry.handler
+	return entry, entry.handler
+}
+
+func instanceOfUploadDataProvider(self C.Cronet_UploadDataProviderPtr) UploadDataProviderHandler {
+	_, handler := lookupUploadDataProvider(self)
+	return handler
 }
 
 //export cronetUploadDataProviderGetLength
@@ -98,13 +104,15 @@ func cronetUploadDataProviderRewind(self C.Cronet_UploadDataProviderPtr, sink C.
 //export cronetUploadDataProviderClose
 func cronetUploadDataProviderClose(self C.Cronet_UploadDataProviderPtr) {
 	ptr := uintptr(unsafe.Pointer(self))
-	handler := instanceOfUploadDataProvider(self)
+	entry, handler := lookupUploadDataProvider(self)
 	if handler == nil {
 		return // Post-destroy callback, silently ignore
 	}
 	handler.Close(UploadDataProvider{ptr})
 	// Close is terminal callback - safe to cleanup
 	uploadDataAccess.Lock()
-	delete(uploadDataProviderMap, ptr)
+	if uploadDataProviderMap[ptr] == entry {
+		delete(uploadDataProviderMap, ptr)
+	}
 	uploadDataAccess.Unlock()
 }

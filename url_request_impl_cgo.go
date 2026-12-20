@@ -45,6 +45,7 @@ func NewURLRequestWith(handler URLRequestHandler) URLRequest {
 	urlRequestHandlerAccess.Lock()
 	urlRequestHandlerMap[ptrVal] = handler
 	urlRequestHandlerAccess.Unlock()
+	registerURLRequest(ptrVal)
 	return URLRequest{ptrVal}
 }
 

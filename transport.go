@@ -21,12 +21,52 @@ type RoundTripper struct {
 	closeExecutor bool
 }
 
+// roundTripperExecutorQueue serializes callbacks for the executor owned by a
+// RoundTripper when the caller did not provide one. Cronet posts request and
+// upload callbacks in order; starting a fresh goroutine for each task can run
+// upload Read and Close concurrently and invalidate the provider mid-callback.
+type roundTripperExecutorQueue struct {
+	access  sync.Mutex
+	queue   []Runnable
+	running bool
+}
+
+func (q *roundTripperExecutorQueue) execute(_ Executor, command Runnable) {
+	q.access.Lock()
+	q.queue = append(q.queue, command)
+	if !q.running {
+		q.running = true
+		go q.drain()
+	}
+	q.access.Unlock()
+}
+
+func (q *roundTripperExecutorQueue) drain() {
+	for {
+		q.access.Lock()
+		if len(q.queue) == 0 {
+			q.running = false
+			q.access.Unlock()
+			return
+		}
+		command := q.queue[0]
+		q.queue[0] = Runnable{}
+		q.queue = q.queue[1:]
+		q.access.Unlock()
+
+		command.Run()
+		command.Destroy()
+	}
+}
+
 func (t *RoundTripper) close() {
 	if t.closeEngine {
+		t.closeEngine = false
 		t.Engine.Shutdown()
 		t.Engine.Destroy()
 	}
 	if t.closeExecutor {
+		t.closeExecutor = false
 		t.Executor.Destroy()
 	}
 }
@@ -47,12 +87,8 @@ func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) 
 	}
 	var emptyExecutor Executor
 	if t.Executor == emptyExecutor {
-		t.Executor = NewExecutor(func(executor Executor, command Runnable) {
-			go func() {
-				command.Run()
-				command.Destroy()
-			}()
-		})
+		queue := &roundTripperExecutorQueue{}
+		t.Executor = NewExecutor(queue.execute)
 		t.closeExecutor = true
 		if !t.closeEngine {
 			runtime.SetFinalizer(t, (*RoundTripper).close)
@@ -104,7 +140,10 @@ func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) 
 	requestParams.Destroy()
 	urlRequest.Start()
 	responseHandler.wg.Wait()
-	return &responseHandler.response, responseHandler.err
+	responseHandler.access.Lock()
+	resultErr := responseHandler.err
+	responseHandler.access.Unlock()
+	return &responseHandler.response, resultErr
 }
 
 type urlResponse struct {
@@ -122,6 +161,10 @@ type urlResponse struct {
 	readBuffer Buffer
 	cancel     chan struct{}
 	done       chan struct{}
+	// redirectRejected marks a synthetic response returned because
+	// CheckRedirect declined a redirect. Canceling the native request for
+	// teardown must not turn that already-decided response into an error.
+	redirectRejected bool
 }
 
 func (r *urlResponse) monitorContext(ctx context.Context) {
@@ -132,13 +175,18 @@ func (r *urlResponse) monitorContext(ctx context.Context) {
 	case <-r.cancel:
 	case <-r.done:
 	case <-ctx.Done():
-		r.err = ctx.Err()
+		r.access.Lock()
+		if r.err == nil {
+			r.err = ctx.Err()
+		}
+		r.access.Unlock()
 		r.Close()
 	}
 }
 
 func (r *urlResponse) OnRedirectReceived(self URLRequestCallback, request URLRequest, info URLResponseInfo, newLocationUrl string) {
 	if r.checkRedirect != nil && !r.checkRedirect(newLocationUrl) {
+		r.access.Lock()
 		r.response.Status = info.StatusText()
 		r.response.StatusCode = info.StatusCode()
 		headerLen := info.HeaderSize()
@@ -147,7 +195,10 @@ func (r *urlResponse) OnRedirectReceived(self URLRequestCallback, request URLReq
 			r.response.Header.Set(header.Name(), header.Value())
 		}
 		r.response.Body = io.NopCloser(io.MultiReader())
-		r.wg.Done()
+		r.redirectRejected = true
+		r.access.Unlock()
+		request.Cancel()
+		r.wgDone.Do(r.wg.Done)
 		return
 	}
 	request.FollowRedirect()
@@ -171,7 +222,7 @@ func (r *urlResponse) OnResponseStarted(self URLRequestCallback, request URLRequ
 func (r *urlResponse) Read(p []byte) (n int, err error) {
 	select {
 	case <-r.done:
-		return 0, r.err
+		return 0, r.errorValue()
 	default:
 	}
 
@@ -179,12 +230,17 @@ func (r *urlResponse) Read(p []byte) (n int, err error) {
 
 	select {
 	case <-r.done:
-		return 0, r.err
+		err = r.err
+		r.access.Unlock()
+		return 0, err
 	default:
 	}
 
 	r.readBuffer = NewBuffer()
-	r.readBuffer.InitWithDataAndCallback(p, NewBufferCallback(nil))
+	// No data callback is needed for a read Buffer: its backing storage is
+	// caller-owned. Passing a zero callback avoids creating an app-owned
+	// native callback stub for every Read (and never destroying it).
+	r.readBuffer.InitWithDataAndCallback(p, BufferCallback{})
 	r.request.Read(r.readBuffer)
 	r.access.Unlock()
 
@@ -194,8 +250,14 @@ func (r *urlResponse) Read(p []byte) (n int, err error) {
 	case <-r.cancel:
 		return 0, net.ErrClosed
 	case <-r.done:
-		return 0, r.err
+		return 0, r.errorValue()
 	}
+}
+
+func (r *urlResponse) errorValue() error {
+	r.access.Lock()
+	defer r.access.Unlock()
+	return r.err
 }
 
 func (r *urlResponse) Close() error {
@@ -225,15 +287,31 @@ func (r *urlResponse) OnReadCompleted(self URLRequestCallback, request URLReques
 	defer r.access.Unlock()
 
 	if bytesRead == 0 {
+		r.releaseReadBuffer(buffer)
 		r.close(request, io.EOF)
 		return
 	}
 
 	select {
 	case <-r.cancel:
+		r.releaseReadBuffer(buffer)
 	case <-r.done:
+		r.releaseReadBuffer(buffer)
 	case r.read <- int(bytesRead):
-		r.readBuffer.Destroy()
+		r.releaseReadBuffer(buffer)
+	}
+}
+
+// releaseReadBuffer returns the Buffer ownership handed back by
+// URLRequestCallbackHandler.OnReadCompleted(). The underlying native request
+// releases or destroys a Buffer that it never delivers; once it invokes
+// OnReadCompleted, the application owns the Buffer even when cancellation won
+// the select below.
+func (r *urlResponse) releaseReadBuffer(buffer Buffer) {
+	if buffer.ptr != 0 {
+		buffer.Destroy()
+	}
+	if r.readBuffer.ptr == buffer.ptr {
 		r.readBuffer = Buffer{}
 	}
 }
@@ -260,7 +338,7 @@ func (r *urlResponse) close(request URLRequest, err error) {
 	default:
 	}
 
-	if r.err == nil {
+	if r.err == nil && !r.redirectRejected {
 		r.err = err
 	}
 

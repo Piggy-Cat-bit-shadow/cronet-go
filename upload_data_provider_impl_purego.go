@@ -35,14 +35,19 @@ func init() {
 	uploadDataProviderClose = purego.NewCallback(onCloseCallback)
 }
 
-func instanceOfUploadDataProvider(self uintptr) UploadDataProviderHandler {
+func lookupUploadDataProvider(self uintptr) (*uploadDataProviderEntry, UploadDataProviderHandler) {
 	uploadDataAccess.RLock()
 	defer uploadDataAccess.RUnlock()
 	entry := uploadDataProviderMap[self]
 	if entry == nil || entry.destroyed.Load() {
-		return nil
+		return nil, nil
 	}
-	return entry.handler
+	return entry, entry.handler
+}
+
+func instanceOfUploadDataProvider(self uintptr) UploadDataProviderHandler {
+	_, handler := lookupUploadDataProvider(self)
+	return handler
 }
 
 func onGetLengthCallback(self uintptr) uintptr {
@@ -79,13 +84,15 @@ func onRewindCallback(self, sink uintptr) uintptr {
 }
 
 func onCloseCallback(self uintptr) uintptr {
-	handler := instanceOfUploadDataProvider(self)
+	entry, handler := lookupUploadDataProvider(self)
 	if handler == nil {
 		return 0
 	}
 	handler.Close(UploadDataProvider{self})
 	uploadDataAccess.Lock()
-	delete(uploadDataProviderMap, self)
+	if uploadDataProviderMap[self] == entry {
+		delete(uploadDataProviderMap, self)
+	}
 	uploadDataAccess.Unlock()
 	return 0
 }
@@ -107,11 +114,12 @@ func NewUploadDataProvider(handler UploadDataProviderHandler) UploadDataProvider
 }
 
 func (p UploadDataProvider) Destroy() {
-	uploadDataAccess.RLock()
+	uploadDataAccess.Lock()
 	entry := uploadDataProviderMap[p.ptr]
-	uploadDataAccess.RUnlock()
 	if entry != nil {
 		entry.destroyed.Store(true)
+		delete(uploadDataProviderMap, p.ptr)
 	}
+	uploadDataAccess.Unlock()
 	cronet.UploadDataProviderDestroy(p.ptr)
 }

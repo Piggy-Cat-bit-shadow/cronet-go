@@ -64,11 +64,8 @@ func (e Executor) Destroy() {
 	entry := executors[e.ptr]
 	if entry != nil {
 		entry.destroyed.Store(true)
+		delete(executors, e.ptr)
 	}
 	executorAccess.Unlock()
 	cronet.ExecutorDestroy(e.ptr)
-	// Cleanup after C destroy
-	executorAccess.Lock()
-	delete(executors, e.ptr)
-	executorAccess.Unlock()
 }

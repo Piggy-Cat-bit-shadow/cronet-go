@@ -22,12 +22,11 @@ func init() {
 }
 
 func cronetURLRequestStatusListenerOnStatus(self uintptr, status int32) uintptr {
-	urlRequestStatusListenerAccess.Lock()
+	urlRequestStatusListenerAccess.RLock()
 	listener := urlRequestStatusListenerMap[self]
-	delete(urlRequestStatusListenerMap, self) // One-shot callback
-	urlRequestStatusListenerAccess.Unlock()
+	urlRequestStatusListenerAccess.RUnlock()
 	if listener == nil {
-		return 0 // Race with Destroy() or already invoked - silently return
+		return 0 // Destroyed listener - silently ignore.
 	}
 	listener(URLRequestStatusListener{self}, URLRequestStatusListenerStatus(status))
 	return 0
