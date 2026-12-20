@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-func round10NewEngine(t *testing.T) Engine {
+func round10BindingNewEngine(t *testing.T) Engine {
 	t.Helper()
 	params := NewEngineParams()
 	params.SetEnableCheckResult(false)
@@ -59,7 +59,7 @@ func round10Get(t *testing.T, transport *RoundTripper, url string) (int, string,
 
 func TestRound10BindingEndToEnd(t *testing.T) {
 	t.Run("success_then_second_request", func(t *testing.T) {
-		engine := round10NewEngine(t)
+		engine := round10BindingNewEngine(t)
 		transport := &RoundTripper{Engine: engine}
 		defer transport.close()
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -85,7 +85,7 @@ func TestRound10BindingEndToEnd(t *testing.T) {
 	})
 
 	t.Run("connection_failure_then_second_request", func(t *testing.T) {
-		engine := round10NewEngine(t)
+		engine := round10BindingNewEngine(t)
 		transport := &RoundTripper{Engine: engine}
 		defer transport.close()
 		closed, err := net.Listen("tcp", "127.0.0.1:0")
@@ -110,7 +110,7 @@ func TestRound10BindingEndToEnd(t *testing.T) {
 	})
 
 	t.Run("context_cancel_then_second_request", func(t *testing.T) {
-		engine := round10NewEngine(t)
+		engine := round10BindingNewEngine(t)
 		transport := &RoundTripper{Engine: engine}
 		defer transport.close()
 		started := make(chan struct{})
@@ -168,7 +168,7 @@ func TestRound10BindingEndToEnd(t *testing.T) {
 	})
 
 	t.Run("repeated_transport_close", func(t *testing.T) {
-		engine := round10NewEngine(t)
+		engine := round10BindingNewEngine(t)
 		transport := &RoundTripper{Engine: engine}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, "close-ok")
