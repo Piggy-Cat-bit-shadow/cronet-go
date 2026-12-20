@@ -19,6 +19,11 @@ var (
 	dialerCallback      uintptr
 	udpDialerCallback   uintptr
 	socketCloseCallback uintptr
+	dialerIdleCallback  uintptr
+
+	// Test-only regression hook: legacy callers are represented by not
+	// installing the idle callback at all.
+	disableDialerIdleRegistrationForTesting bool
 )
 
 func init() {
@@ -61,6 +66,12 @@ func init() {
 		notifySocketClose(socketID)
 		return 0
 	})
+	// Switches the native factory to the bounded-teardown contract. The Go
+	// maps are already retired by token before native Destroy, so this callback
+	// only acknowledges that no dialer callback can run any more.
+	dialerIdleCallback = purego.NewCallback(func(context uintptr) uintptr {
+		return 0
+	})
 }
 
 func NewEngine() Engine {
@@ -68,13 +79,11 @@ func NewEngine() Engine {
 }
 
 func (e Engine) Destroy() {
+	// Unregister this generation's dialer entries before the native address
+	// can be reused by a new Engine. Never clean up pointer-keyed state after
+	// EngineDestroy: another engine may already own that address.
+	unregisterEngineDialers(e.ptr)
 	cronet.EngineDestroy(e.ptr)
-	dialerAccess.Lock()
-	delete(dialerMap, e.ptr)
-	dialerAccess.Unlock()
-	udpDialerAccess.Lock()
-	delete(udpDialerMap, e.ptr)
-	udpDialerAccess.Unlock()
 }
 
 // StartWithParams starts Engine using given |params|. The engine must be started once
@@ -210,15 +219,21 @@ func (e Engine) CloseAllConnections() {
 func (e Engine) SetDialer(dialer Dialer) {
 	if dialer == nil {
 		cronet.EngineSetDialer(e.ptr, 0, 0)
-		dialerAccess.Lock()
-		delete(dialerMap, e.ptr)
-		dialerAccess.Unlock()
+		if context, ok := engineDialerContexts.Load(e.ptr); ok {
+			dialerAccess.Lock()
+			delete(dialerMap, context.(uintptr))
+			dialerAccess.Unlock()
+		}
 		return
 	}
+	context := dialerContextForEngine(e.ptr)
 	dialerAccess.Lock()
-	dialerMap[e.ptr] = dialer
+	dialerMap[context] = dialer
 	dialerAccess.Unlock()
-	cronet.EngineSetDialer(e.ptr, dialerCallback, e.ptr)
+	cronet.EngineSetDialer(e.ptr, dialerCallback, context)
+	if !disableDialerIdleRegistrationForTesting {
+		cronet.EngineSetDialerIdleCallback(e.ptr, dialerIdleCallback, context)
+	}
 }
 
 // SetUDPDialer sets a custom dialer for UDP sockets.
@@ -229,13 +244,19 @@ func (e Engine) SetDialer(dialer Dialer) {
 func (e Engine) SetUDPDialer(dialer UDPDialer) {
 	if dialer == nil {
 		cronet.EngineSetUdpDialer(e.ptr, 0, 0, 0)
-		udpDialerAccess.Lock()
-		delete(udpDialerMap, e.ptr)
-		udpDialerAccess.Unlock()
+		if context, ok := engineDialerContexts.Load(e.ptr); ok {
+			udpDialerAccess.Lock()
+			delete(udpDialerMap, context.(uintptr))
+			udpDialerAccess.Unlock()
+		}
 		return
 	}
+	context := dialerContextForEngine(e.ptr)
 	udpDialerAccess.Lock()
-	udpDialerMap[e.ptr] = dialer
+	udpDialerMap[context] = dialer
 	udpDialerAccess.Unlock()
-	cronet.EngineSetUdpDialer(e.ptr, udpDialerCallback, e.ptr, socketCloseCallback)
+	cronet.EngineSetUdpDialer(e.ptr, udpDialerCallback, context, socketCloseCallback)
+	if !disableDialerIdleRegistrationForTesting {
+		cronet.EngineSetDialerIdleCallback(e.ptr, dialerIdleCallback, context)
+	}
 }

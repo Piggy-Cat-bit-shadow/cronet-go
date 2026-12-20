@@ -244,6 +244,11 @@ func registerSymbols() error {
 	if err := registerFunc(&cronetEngineSetUdpDialer, "Cronet_Engine_SetUdpDialer"); err != nil {
 		return err
 	}
+	// Optional: older native libraries do not export the idle-callback setter.
+	// Keep loading them so the old blocking-shutdown contract still applies.
+	if sym, err := lookupSymbol("Cronet_Engine_SetDialerIdleCallback"); err == nil {
+		purego.RegisterFunc(&cronetEngineSetDialerIdleCallback, sym)
+	}
 
 	// EngineParams
 	if err := registerFunc(&cronetEngineParamsCreate, "Cronet_EngineParams_Create"); err != nil {

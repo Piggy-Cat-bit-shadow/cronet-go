@@ -10,6 +10,7 @@ package cronet
 // extern CRONET_EXPORT intptr_t cronetDialerCallback(void* context, char* address, uint16_t port);
 // extern CRONET_EXPORT intptr_t cronetUdpDialerCallback(void* context, char* address, uint16_t port, char* out_local_address, uint16_t* out_local_port, uint64_t* out_socket_id);
 // extern CRONET_EXPORT void cronetSocketCloseCallback(uint64_t socket_id);
+// extern CRONET_EXPORT void cronetDialerIdleCallback(void* context);
 import "C"
 
 import (
@@ -22,12 +23,74 @@ var (
 	dialerMap       = make(map[uintptr]Dialer)
 	udpDialerAccess sync.RWMutex
 	udpDialerMap    = make(map[uintptr]UDPDialer)
+
+	// cgo passes an opaque C allocation (not the small integer token itself)
+	// through the C context/user_data back to Go. This satisfies cgo checkptr
+	// (a low integer is not a valid unsafe.Pointer) while the map keys stay
+	// the integer generation tokens used by the shared purego/cgo logic.
+	dialerContextCells   sync.Map // token uintptr -> unsafe.Pointer (C.malloc cell)
+	dialerIdleRegistered sync.Map // token uintptr -> struct{}, idle setter available
 )
+
+func dialerContextCell(token uintptr) unsafe.Pointer {
+	if value, ok := dialerContextCells.Load(token); ok {
+		return value.(unsafe.Pointer)
+	}
+	cell := C.malloc(C.size_t(unsafe.Sizeof(C.uintptr_t(0))))
+	if cell == nil {
+		panic("cronet: malloc dialer context cell failed")
+	}
+	*(*C.uintptr_t)(cell) = C.uintptr_t(token)
+	actual, loaded := dialerContextCells.LoadOrStore(token, cell)
+	if loaded {
+		C.free(cell)
+		return actual.(unsafe.Pointer)
+	}
+	return cell
+}
+
+func dialerTokenFromContext(context unsafe.Pointer) uintptr {
+	if context == nil {
+		return 0
+	}
+	return uintptr(*(*C.uintptr_t)(context))
+}
+
+func releaseDialerContextCell(token uintptr) {
+	if value, ok := dialerContextCells.LoadAndDelete(token); ok {
+		C.free(value.(unsafe.Pointer))
+	}
+}
+
+// releaseIdleRegistrationIfNoDialer handles pre-Start removal of the last
+// custom dialer. With no custom dialer at StartWithParams the native contract
+// never invokes the idle callback; clear that registration before it can hold
+// a stale C cell, then leave the cell for Engine.Destroy to free. If another
+// dialer remains, keep both the idle registration and the cell untouched.
+func (e Engine) releaseIdleRegistrationIfNoDialer(token uintptr) {
+	dialerAccess.RLock()
+	_, hasTCP := dialerMap[token]
+	dialerAccess.RUnlock()
+	udpDialerAccess.RLock()
+	_, hasUDP := udpDialerMap[token]
+	udpDialerAccess.RUnlock()
+	if hasTCP || hasUDP {
+		return
+	}
+	if _, ok := dialerIdleRegistered.Load(token); !ok {
+		return
+	}
+	if clearDialerIdleCallbackCgo(unsafe.Pointer(e.ptr)) {
+		dialerIdleRegistered.Delete(token)
+		// Do not free the cell here: Engine.Destroy sees no registered idle
+		// callback and frees the cell after the native engine is destroyed.
+	}
+}
 
 //export cronetDialerCallback
 func cronetDialerCallback(context unsafe.Pointer, address *C.char, port C.uint16_t) C.intptr_t {
 	dialerAccess.RLock()
-	dialer, ok := dialerMap[uintptr(context)]
+	dialer, ok := dialerMap[dialerTokenFromContext(context)]
 	dialerAccess.RUnlock()
 	if !ok {
 		return -104 // ERR_CONNECTION_FAILED
@@ -38,7 +101,7 @@ func cronetDialerCallback(context unsafe.Pointer, address *C.char, port C.uint16
 //export cronetUdpDialerCallback
 func cronetUdpDialerCallback(context unsafe.Pointer, address *C.char, port C.uint16_t, outLocalAddress *C.char, outLocalPort *C.uint16_t, outSocketID *C.uint64_t) C.intptr_t {
 	udpDialerAccess.RLock()
-	dialer, ok := udpDialerMap[uintptr(context)]
+	dialer, ok := udpDialerMap[dialerTokenFromContext(context)]
 	udpDialerAccess.RUnlock()
 	if !ok {
 		return -104 // ERR_CONNECTION_FAILED
@@ -65,21 +128,41 @@ func cronetSocketCloseCallback(socketID C.uint64_t) {
 	notifySocketClose(uint64(socketID))
 }
 
+//export cronetDialerIdleCallback
+func cronetDialerIdleCallback(context unsafe.Pointer) {
+	if context == nil {
+		return
+	}
+	token := dialerTokenFromContext(context)
+	dialerIdleRegistered.Delete(token)
+	releaseDialerContextCell(token)
+}
+
 func NewEngine() Engine {
 	return Engine{uintptr(unsafe.Pointer(C.Cronet_Engine_Create()))}
 }
 
 func (e Engine) Destroy() {
+	var token uintptr
+	if value, ok := engineDialerContexts.Load(e.ptr); ok {
+		token = value.(uintptr)
+	}
+	_, idleRegistered := dialerIdleRegistered.Load(token)
+	// Unregister this generation's dialer entries before the native address
+	// can be reused by a new Engine. Never clean up pointer-keyed state after
+	// EngineDestroy: another engine may already own that address.
+	unregisterEngineDialers(e.ptr)
 	C.Cronet_Engine_Destroy(C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)))
 	engineHandlerAccess.Lock()
 	delete(engineHandlerMap, e.ptr)
 	engineHandlerAccess.Unlock()
-	dialerAccess.Lock()
-	delete(dialerMap, e.ptr)
-	dialerAccess.Unlock()
-	udpDialerAccess.Lock()
-	delete(udpDialerMap, e.ptr)
-	udpDialerAccess.Unlock()
+	if token != 0 && !idleRegistered {
+		// Old native library (no idle setter): its legacy Destroy waited for
+		// every dialer callback, so no callback can use the context cell now.
+		// With idle support the idle callback owns and frees the cell.
+		dialerIdleRegistered.Delete(token)
+		releaseDialerContextCell(token)
+	}
 }
 
 // StartWithParams starts Engine using given |params|. The engine must be started once
@@ -220,19 +303,28 @@ func (e Engine) CloseAllConnections() {
 func (e Engine) SetDialer(dialer Dialer) {
 	if dialer == nil {
 		C.Cronet_Engine_SetDialer(C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)), nil, nil)
-		dialerAccess.Lock()
-		delete(dialerMap, e.ptr)
-		dialerAccess.Unlock()
+		if context, ok := engineDialerContexts.Load(e.ptr); ok {
+			token := context.(uintptr)
+			dialerAccess.Lock()
+			delete(dialerMap, token)
+			dialerAccess.Unlock()
+			e.releaseIdleRegistrationIfNoDialer(token)
+		}
 		return
 	}
+	context := dialerContextForEngine(e.ptr)
+	handle := dialerContextCell(context)
 	dialerAccess.Lock()
-	dialerMap[e.ptr] = dialer
+	dialerMap[context] = dialer
 	dialerAccess.Unlock()
 	C.Cronet_Engine_SetDialer(
 		C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)),
 		(*[0]byte)(C.cronetDialerCallback),
-		unsafe.Pointer(e.ptr),
+		handle,
 	)
+	if setDialerIdleCallbackCgo(unsafe.Pointer(e.ptr), handle) {
+		dialerIdleRegistered.Store(context, struct{}{})
+	}
 }
 
 // SetUDPDialer sets a custom dialer for UDP sockets.
@@ -243,18 +335,27 @@ func (e Engine) SetDialer(dialer Dialer) {
 func (e Engine) SetUDPDialer(dialer UDPDialer) {
 	if dialer == nil {
 		C.Cronet_Engine_SetUdpDialer(C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)), nil, nil, nil)
-		udpDialerAccess.Lock()
-		delete(udpDialerMap, e.ptr)
-		udpDialerAccess.Unlock()
+		if context, ok := engineDialerContexts.Load(e.ptr); ok {
+			token := context.(uintptr)
+			udpDialerAccess.Lock()
+			delete(udpDialerMap, token)
+			udpDialerAccess.Unlock()
+			e.releaseIdleRegistrationIfNoDialer(token)
+		}
 		return
 	}
+	context := dialerContextForEngine(e.ptr)
+	handle := dialerContextCell(context)
 	udpDialerAccess.Lock()
-	udpDialerMap[e.ptr] = dialer
+	udpDialerMap[context] = dialer
 	udpDialerAccess.Unlock()
 	C.Cronet_Engine_SetUdpDialer(
 		C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)),
 		(*[0]byte)(C.cronetUdpDialerCallback),
-		unsafe.Pointer(e.ptr),
+		handle,
 		(*[0]byte)(C.cronetSocketCloseCallback),
 	)
+	if setDialerIdleCallbackCgo(unsafe.Pointer(e.ptr), handle) {
+		dialerIdleRegistered.Store(context, struct{}{})
+	}
 }
