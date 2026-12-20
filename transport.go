@@ -113,7 +113,11 @@ func (t *RoundTripper) newReadBuffer(data []byte) Buffer {
 		return t.testHooks.newBuffer(data)
 	}
 	buffer := NewBuffer()
-	buffer.InitWithDataAndCallback(data, BufferCallback{})
+	// Native owns the read storage for the whole in-flight operation. Caller p
+	// is only written by our OnReadCompleted copy after native has returned the
+	// buffer; native never retains or writes the caller's address (and no cgo
+	// pointer crosses the asynchronous call boundary).
+	buffer.InitWithAlloc(int64(len(data)))
 	return buffer
 }
 
@@ -268,6 +272,7 @@ type urlResponse struct {
 	access     sync.Mutex
 	readMu     sync.Mutex
 	read       chan int
+	readTarget []byte
 	readBuffer Buffer
 	cancel     chan struct{}
 	done       chan struct{}
@@ -405,9 +410,17 @@ func (r *urlResponse) Read(p []byte) (n int, err error) {
 		<-r.done
 		return 0, err
 	}
+	select {
+	case <-r.cancel:
+		r.access.Unlock()
+		<-r.done
+		return 0, net.ErrClosed
+	default:
+	}
 
 	buffer := r.roundTripper.newReadBuffer(p)
 	r.readBuffer = buffer
+	r.readTarget = p
 	readResult := r.roundTripper.readRequest(r.request, buffer)
 	if readResult != ResultSuccess {
 		// A failed URLRequest.Read does not take ownership of the Buffer. The
@@ -416,6 +429,7 @@ func (r *urlResponse) Read(p []byte) (n int, err error) {
 		if r.readBuffer.ptr == buffer.ptr {
 			r.readBuffer = Buffer{}
 		}
+		r.readTarget = nil
 		if r.err == nil {
 			r.err = roundTripperResultError("Read", readResult)
 		}
@@ -442,10 +456,17 @@ func (r *urlResponse) Read(p []byte) (n int, err error) {
 	select {
 	case bytesRead := <-r.read:
 		return bytesRead, nil
-	case <-r.cancel:
-		return 0, net.ErrClosed
 	case <-r.done:
-		return 0, r.errorValue()
+		err = r.errorValue()
+		r.access.Lock()
+		r.readTarget = nil
+		// Native Read(done) destroys an accepted Buffer itself and never sends
+		// OnReadCompleted. Drop our stale reference without a second Destroy.
+		if r.readBuffer.ptr == buffer.ptr {
+			r.readBuffer = Buffer{}
+		}
+		r.access.Unlock()
+		return 0, err
 	}
 }
 
@@ -465,6 +486,7 @@ func (r *urlResponse) Close() error {
 	select {
 	case <-r.cancel:
 		r.access.Unlock()
+		<-r.done
 		return os.ErrClosed
 	case <-r.done:
 		r.access.Unlock()
@@ -487,18 +509,44 @@ func (r *urlResponse) OnReadCompleted(self URLRequestCallback, request URLReques
 
 	if bytesRead == 0 {
 		r.releaseReadBuffer(buffer)
+		r.readTarget = nil
 		r.closeLocked(request, io.EOF)
 		return
 	}
 
-	select {
-	case <-r.cancel:
-		r.releaseReadBuffer(buffer)
-	case <-r.done:
-		r.releaseReadBuffer(buffer)
-	case r.read <- int(bytesRead):
-		r.releaseReadBuffer(buffer)
+	terminatedOrCanceled := r.terminal
+	if !terminatedOrCanceled {
+		select {
+		case <-r.cancel:
+			terminatedOrCanceled = true
+		case <-r.done:
+			terminatedOrCanceled = true
+		default:
+		}
 	}
+	if terminatedOrCanceled {
+		r.releaseReadBuffer(buffer)
+		r.readTarget = nil
+		r.access.Unlock()
+		return
+	}
+	if r.readTarget == nil {
+		// A low-level caller called URLRequest.Read directly without going
+		// through urlResponse.Read; no caller-owned slice needs a copy here.
+		r.releaseReadBuffer(buffer)
+		r.access.Unlock()
+		return
+	}
+	data := buffer.DataSlice()
+	if int64(len(data)) < bytesRead {
+		bytesRead = int64(len(data))
+	}
+	n := copy(r.readTarget, data[:bytesRead])
+	r.readTarget = nil
+	// Release native buffer before waking Read. On return Read's caller slice
+	// already owns its copied bytes and native no longer references it.
+	r.releaseReadBuffer(buffer)
+	r.read <- n
 	r.access.Unlock()
 }
 
@@ -564,7 +612,17 @@ func (r *urlResponse) closeLocked(request URLRequest, err error) {
 		callback.Destroy()
 		r.finishTerminal()
 	})
-	executor.Execute(cleanup)
+	// closeLocked is normally entered from the terminal callback itself, which
+	// is running on the single worker of this serial executor. Calling
+	// Execute synchronously there blocks on an unbuffered/full task queue while
+	// the only worker is this callback: a self-deadlock. Submit from a separate
+	// goroutine. For a serial executor (Execute only queues; the worker runs
+	// one Runnable.Run to completion before taking the next task), this task
+	// cannot run until the terminal callback has returned to native and its
+	// Runnable has finished; the FIFO executor is the callback-return gate.
+	go func() {
+		executor.Execute(cleanup)
+	}()
 }
 
 type bodyUploadProvider struct {
