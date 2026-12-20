@@ -181,6 +181,7 @@ func (t *RoundTripper) RoundTrip(request *http.Request) (*http.Response, error) 
 	responseHandler.wg.Add(1)
 
 	callback := NewURLRequestCallback(&responseHandler)
+	responseHandler.callback = callback
 	urlRequest := NewURLRequest()
 	responseHandler.request = urlRequest
 	cleanupBeforeStart := func(resultErr error) (*http.Response, error) {
@@ -229,6 +230,8 @@ type urlResponse struct {
 
 	access     sync.Mutex
 	readMu     sync.Mutex
+	terminal   bool
+	callback   URLRequestCallback
 	read       chan int
 	readBuffer Buffer
 	cancel     chan struct{}
@@ -244,6 +247,7 @@ type urlResponse struct {
 // from hanging forever; the caller has already destroyed the request/callback.
 func (r *urlResponse) finishBeforeStart(err error) {
 	r.access.Lock()
+	r.terminal = true
 	if r.err == nil {
 		r.err = err
 	}
@@ -276,6 +280,10 @@ func (r *urlResponse) monitorContext(ctx context.Context) {
 func (r *urlResponse) OnRedirectReceived(self URLRequestCallback, request URLRequest, info URLResponseInfo, newLocationUrl string) {
 	if r.checkRedirect != nil && !r.checkRedirect(newLocationUrl) {
 		r.access.Lock()
+		if r.terminal {
+			r.access.Unlock()
+			return
+		}
 		r.response.Status = info.StatusText()
 		r.response.StatusCode = info.StatusCode()
 		headerLen := info.HeaderSize()
@@ -285,12 +293,24 @@ func (r *urlResponse) OnRedirectReceived(self URLRequestCallback, request URLReq
 		}
 		r.response.Body = io.NopCloser(io.MultiReader())
 		r.redirectRejected = true
-		r.access.Unlock()
 		request.Cancel()
+		r.access.Unlock()
 		r.wgDone.Do(r.wg.Done)
 		return
 	}
+	r.access.Lock()
+	if r.terminal {
+		r.access.Unlock()
+		return
+	}
+	select {
+	case <-r.cancel:
+		r.access.Unlock()
+		return
+	default:
+	}
 	request.FollowRedirect()
+	r.access.Unlock()
 }
 
 func (r *urlResponse) OnResponseStarted(self URLRequestCallback, request URLRequest, info URLResponseInfo) {
@@ -327,6 +347,11 @@ func (r *urlResponse) Read(p []byte) (n int, err error) {
 		return 0, err
 	default:
 	}
+	if r.terminal {
+		err = r.err
+		r.access.Unlock()
+		return 0, err
+	}
 
 	buffer := r.roundTripper.newReadBuffer(p)
 	r.readBuffer = buffer
@@ -342,7 +367,6 @@ func (r *urlResponse) Read(p []byte) (n int, err error) {
 			r.err = roundTripperResultError("Read", readResult)
 		}
 		resultErr := r.err
-		r.access.Unlock()
 		if buffer.ptr != 0 {
 			buffer.Destroy()
 		}
@@ -351,6 +375,7 @@ func (r *urlResponse) Read(p []byte) (n int, err error) {
 		// that destroys the URLRequest. Read must not return while that terminal
 		// is still pending or leak the request registry entry.
 		r.request.Cancel()
+		r.access.Unlock()
 		<-r.done
 		return 0, resultErr
 	}
@@ -374,6 +399,11 @@ func (r *urlResponse) errorValue() error {
 
 func (r *urlResponse) Close() error {
 	r.access.Lock()
+	if r.terminal {
+		r.access.Unlock()
+		<-r.done
+		return os.ErrClosed
+	}
 	select {
 	case <-r.cancel:
 		r.access.Unlock()
@@ -396,11 +426,10 @@ func (r *urlResponse) Close() error {
 
 func (r *urlResponse) OnReadCompleted(self URLRequestCallback, request URLRequest, info URLResponseInfo, buffer Buffer, bytesRead int64) {
 	r.access.Lock()
-	defer r.access.Unlock()
 
 	if bytesRead == 0 {
 		r.releaseReadBuffer(buffer)
-		r.close(request, io.EOF)
+		r.closeLocked(request, io.EOF)
 		return
 	}
 
@@ -412,6 +441,7 @@ func (r *urlResponse) OnReadCompleted(self URLRequestCallback, request URLReques
 	case r.read <- int(bytesRead):
 		r.releaseReadBuffer(buffer)
 	}
+	r.access.Unlock()
 }
 
 // releaseReadBuffer returns the Buffer ownership handed back by
@@ -442,21 +472,42 @@ func (r *urlResponse) OnCanceled(self URLRequestCallback, request URLRequest, in
 
 func (r *urlResponse) close(request URLRequest, err error) {
 	r.access.Lock()
-	defer r.access.Unlock()
+	r.closeLocked(request, err)
+}
 
-	select {
-	case <-r.done:
+// closeLocked performs the one terminal transition with r.access held and
+// releases that lock before returning. The native request is destroyed first;
+// the native callback stub is destroyed and done closed by a subsequent task
+// owned by the same serial executor, after the terminal callback has returned.
+func (r *urlResponse) closeLocked(request URLRequest, err error) {
+	if r.terminal {
+		r.access.Unlock()
 		return
-	default:
 	}
+	r.terminal = true
 
 	if r.err == nil && !r.redirectRejected {
 		r.err = err
 	}
 
 	r.wgDone.Do(r.wg.Done)
-	close(r.done)
 	request.Destroy()
+	callback := r.callback
+	executor := r.roundTripper.Executor
+	r.access.Unlock()
+
+	// The terminal callback is still on the native URLRequestCallbackStub's
+	// stack. Destroy that stub only from a subsequent task on the same serial
+	// executor; the handler returns and the callback wrapper retires its Go
+	// registration before this task can run. Closing done here, after both
+	// native objects are released, makes <-done mean resources are returned.
+	cleanup := NewRunnable(func(Runnable) {
+		callback.Destroy()
+		r.access.Lock()
+		close(r.done)
+		r.access.Unlock()
+	})
+	executor.Execute(cleanup)
 }
 
 type bodyUploadProvider struct {

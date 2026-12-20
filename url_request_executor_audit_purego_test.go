@@ -277,9 +277,6 @@ func TestRequestExecutorAuditRejectedRedirectFinishesRequest(t *testing.T) {
 				t.Logf("cleanup: handler.done still not closed")
 			}
 		}
-		if callbackPtr != 0 {
-			URLRequestCallback{ptr: callbackPtr}.Destroy()
-		}
 	}
 	defer cleanup()
 
@@ -635,20 +632,16 @@ func TestRequestExecutorAuditCanceledReadReleasesDeliveredBuffer(t *testing.T) {
 		t.Fatalf("RoundTrip: %v", err)
 	}
 	var handler *urlResponse
-	var callbackPtr uintptr
 	urlRequestCallbackAccess.RLock()
 	for ptr, entry := range urlRequestCallbackMap {
 		if _, existed := before[ptr]; !existed {
 			handler, _ = entry.handler.(*urlResponse)
-			callbackPtr = ptr
 		}
 	}
 	urlRequestCallbackAccess.RUnlock()
 	if handler == nil {
 		t.Fatal("could not locate the request callback handler")
 	}
-	defer URLRequestCallback{ptr: callbackPtr}.Destroy()
-
 	// Pause callback delivery after OnResponseStarted. Then issue Read without
 	// a goroutine waiting on r.read, let the server make OnReadCompleted
 	// runnable, and reproduce the Close() prefix (cancel is closed while the

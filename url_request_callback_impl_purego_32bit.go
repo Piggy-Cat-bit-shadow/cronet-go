@@ -178,5 +178,6 @@ func (c URLRequestCallback) Destroy() {
 		delete(urlRequestCallbackMap, c.ptr)
 	}
 	urlRequestCallbackAccess.Unlock()
+	observeURLRequestCallbackDestroy(c.ptr)
 	cronet.UrlRequestCallbackDestroy(c.ptr)
 }

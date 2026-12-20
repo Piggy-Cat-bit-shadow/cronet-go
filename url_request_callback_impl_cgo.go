@@ -60,6 +60,7 @@ func (c URLRequestCallback) Destroy() {
 		delete(urlRequestCallbackMap, c.ptr)
 	}
 	urlRequestCallbackAccess.Unlock()
+	observeURLRequestCallbackDestroy(c.ptr)
 	C.Cronet_UrlRequestCallback_Destroy(C.Cronet_UrlRequestCallbackPtr(unsafe.Pointer(c.ptr)))
 }
 
