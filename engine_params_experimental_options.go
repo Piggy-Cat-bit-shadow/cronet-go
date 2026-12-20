@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -203,14 +205,236 @@ func (p EngineParams) SetAsyncDNS(enable bool) error {
 // provided nameserver addresses.
 //
 // The nameserver entries must be IP literals, in "ip:port" form (IPv6 in "[ip]:port"
-// form). Passing an empty slice disables the override.
+// form). Bare IPv6 without brackets is not accepted by native ParseHostAndPort and is
+// rejected here. IPv4 is parsed with Chromium's URL IPv4 rules, which also accept
+// non-canonical shorthand (for example "127.1" or "0x7f000001"). Passing an empty
+// slice disables the override.
 func (p EngineParams) SetDNSServerOverride(nameservers []string) error {
 	if len(nameservers) == 0 {
 		return p.SetExperimentalOption("DnsServerOverride", nil)
 	}
+	if err := validateDNSServerOverrides(nameservers); err != nil {
+		return err
+	}
 	return p.SetExperimentalOption("DnsServerOverride", map[string]any{
 		"nameservers": nameservers,
 	})
+}
+
+// validateDNSServerOverrides rejects entries the native DnsServerOverride
+// parser (net::ParseHostAndPort + net::IPAddress::FromIPLiteral) would silently
+// skip. A caller that receives a nil error must not end up with the override
+// disabled: with AsyncDNS=true the built-in resolver would then use the system
+// DNS configuration instead of the requested nameserver.
+//
+// The grammar mirrors net::ParseHostAndPort (url::ParseServerInfo +
+// url::DoParsePort) and net::IPAddress::FromIPLiteral (url::IPv4AddressToNumber /
+// url::IPv6AddressToNumber), including its quirks: ports are ASCII digits only
+// (at most five significant digits after leading zeros, value <= 65535, all
+// zeros is port 0), '@' means userinfo and is rejected, IPv6 must be bracketed
+// at the authority level, and non-canonical URL IPv4 literals are accepted.
+// Everything native would silently skip is rejected here instead.
+func validateDNSServerOverrides(nameservers []string) error {
+	for _, server := range nameservers {
+		host, ok := splitNativeDNSHostPort(server)
+		if !ok {
+			return fmt.Errorf("invalid DNS nameserver %q: not a native host:port spelling", server)
+		}
+		if strings.HasPrefix(host, "[") {
+			if !strings.HasSuffix(host, "]") || !isNativeIPv6Literal(host[1:len(host)-1]) {
+				return fmt.Errorf("invalid DNS nameserver %q: %q is not a bracketed IPv6 literal", server, host)
+			}
+			continue
+		}
+		if strings.Contains(host, ":") {
+			// net::IPAddress::FromIPLiteral wraps any colon-containing host in
+			// brackets before calling url::IPv6AddressToNumber. ParseHostAndPort
+			// has already split at the last colon, so such a host can still be
+			// a valid IPv6 literal (native quirk, e.g. input "1:::2").
+			if !isNativeIPv6Literal(host) {
+				return fmt.Errorf("invalid DNS nameserver %q: %q is not an IP literal", server, host)
+			}
+			continue
+		}
+		if !isNativeIPv4Literal(host) {
+			return fmt.Errorf("invalid DNS nameserver %q: %q is not an IP literal", server, host)
+		}
+	}
+	return nil
+}
+
+// splitNativeDNSHostPort mirrors the host/port split of net::ParseHostAndPort.
+// url::ParseServerInfo splits at the last ':' that follows the last ']'; any '@'
+// creates a userinfo component, which ParseHostAndPort rejects. The returned
+// host still carries brackets for bracketed IPv6 input.
+func splitNativeDNSHostPort(server string) (string, bool) {
+	if server == "" || strings.ContainsRune(server, '@') {
+		return "", false
+	}
+	lastBracket := strings.LastIndexByte(server, ']')
+	lastColon := strings.LastIndexByte(server, ':')
+	if lastColon > lastBracket {
+		host := server[:lastColon]
+		port := server[lastColon+1:]
+		if host == "" {
+			return "", false
+		}
+		if _, ok := parseNativeDNSPort(port); !ok {
+			return "", false
+		}
+		return host, true
+	}
+	return server, true
+}
+
+// parseNativeDNSPort mirrors url::DoParsePort: empty is not a port, leading
+// zeros are skipped (any number of them), an all-zero component is port 0, at
+// most five significant digits are allowed, every significant byte must be an
+// ASCII digit, and the value must not exceed 65535. strconv.Atoi would also
+// accept a leading '+' or '-', which native rejects.
+func parseNativeDNSPort(port string) (int, bool) {
+	if port == "" {
+		return 0, false
+	}
+	index := 0
+	for index < len(port) && port[index] == '0' {
+		index++
+	}
+	if index == len(port) {
+		return 0, true
+	}
+	if len(port)-index > 5 {
+		return 0, false
+	}
+	value := 0
+	for ; index < len(port); index++ {
+		if port[index] < '0' || port[index] > '9' {
+			return 0, false
+		}
+		value = value*10 + int(port[index]-'0')
+	}
+	if value > 65535 {
+		return 0, false
+	}
+	return value, true
+}
+
+// isNativeIPv4Literal mirrors url::IPv4AddressToNumber's acceptance rules as
+// used by net::IPAddress::FromIPLiteral. A terminal dot is ignored, there may be
+// one to four dot-separated components in decimal, octal ('0' prefix) or hex
+// ('0x' prefix), the first components must fit in one byte, and the last fills
+// all remaining bytes.
+func isNativeIPv4Literal(host string) bool {
+	if strings.HasSuffix(host, ".") {
+		host = host[:len(host)-1]
+	}
+	if host == "" {
+		return false
+	}
+	components := strings.Split(host, ".")
+	if len(components) > 4 {
+		return false
+	}
+	values := make([]uint64, len(components))
+	for index, component := range components {
+		value, ok := parseNativeIPv4Component(component)
+		if !ok {
+			return false
+		}
+		values[index] = value
+	}
+	for _, value := range values[:len(values)-1] {
+		if value > 255 {
+			return false
+		}
+	}
+	remainingBytes := 5 - len(components)
+	if values[len(values)-1] > uint64(1)<<(8*remainingBytes)-1 {
+		return false
+	}
+	return true
+}
+
+// parseNativeIPv4Component mirrors url::IPv4ComponentToNumber. It returns the
+// parsed 32-bit-range value, or false for anything the URL canonicalizer would
+// call BROKEN/NEUTRAL. It accepts no sign, whitespace, non-ASCII digit or digits
+// outside the component's base.
+func parseNativeIPv4Component(component string) (uint64, bool) {
+	if component == "" {
+		return 0, false
+	}
+	base := uint64(10)
+	prefix := 0
+	switch {
+	case component[0] == '0' && len(component) > 1 && (component[1] == 'x' || component[1] == 'X'):
+		base = 16
+		prefix = 2
+	case component[0] == '0' && len(component) > 1:
+		base = 8
+		prefix = 1
+	}
+	for prefix < len(component) && component[prefix] == '0' {
+		prefix++
+	}
+	var value uint64
+	for index := prefix; index < len(component); index++ {
+		character := component[index]
+		if character >= 0x80 {
+			return 0, false
+		}
+		var digit uint64
+		switch {
+		case character >= '0' && character <= '9':
+			if base == 8 && character > '7' {
+				return 0, false
+			}
+			digit = uint64(character - '0')
+		case character >= 'a' && character <= 'f' && base == 16:
+			digit = uint64(character-'a') + 10
+		case character >= 'A' && character <= 'F' && base == 16:
+			digit = uint64(character-'A') + 10
+		default:
+			return 0, false
+		}
+		value = value*base + digit
+		if value > 0xffffffff {
+			return 0, false
+		}
+	}
+	return value, true
+}
+
+// isNativeIPv6Literal mirrors url::IPv6AddressToNumber's acceptance for a host
+// with brackets already removed. Go's netip parser is used first; when it
+// rejects an embedded IPv4 tail, the URL grammar allows octal/hex components as
+// long as there are exactly four parts and no trailing dot, so normalize those
+// four parts to decimal and retry.
+func isNativeIPv6Literal(host string) bool {
+	if address, err := netip.ParseAddr(host); err == nil {
+		return address.Is6() && address.Zone() == ""
+	}
+	colon := strings.LastIndexByte(host, ':')
+	if colon < 0 {
+		return false
+	}
+	tail := host[colon+1:]
+	if !strings.Contains(tail, ".") || strings.HasSuffix(tail, ".") {
+		return false
+	}
+	parts := strings.Split(tail, ".")
+	if len(parts) != 4 {
+		return false
+	}
+	canonical := make([]string, 4)
+	for index, part := range parts {
+		value, ok := parseNativeIPv4Component(part)
+		if !ok || value > 255 {
+			return false
+		}
+		canonical[index] = strconv.Itoa(int(value))
+	}
+	address, err := netip.ParseAddr(host[:colon+1] + strings.Join(canonical, "."))
+	return err == nil && address.Is6() && address.Zone() == ""
 }
 
 // SetHostResolverRules sets rules to override DNS resolution.
