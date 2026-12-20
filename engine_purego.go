@@ -20,6 +20,10 @@ var (
 	udpDialerCallback   uintptr
 	socketCloseCallback uintptr
 	dialerIdleCallback  uintptr
+
+	// Test-only regression hook: legacy callers are represented by not
+	// installing the idle callback at all.
+	disableDialerIdleRegistrationForTesting bool
 )
 
 func init() {
@@ -227,7 +231,9 @@ func (e Engine) SetDialer(dialer Dialer) {
 	dialerMap[context] = dialer
 	dialerAccess.Unlock()
 	cronet.EngineSetDialer(e.ptr, dialerCallback, context)
-	cronet.EngineSetDialerIdleCallback(e.ptr, dialerIdleCallback, context)
+	if !disableDialerIdleRegistrationForTesting {
+		cronet.EngineSetDialerIdleCallback(e.ptr, dialerIdleCallback, context)
+	}
 }
 
 // SetUDPDialer sets a custom dialer for UDP sockets.
@@ -250,5 +256,7 @@ func (e Engine) SetUDPDialer(dialer UDPDialer) {
 	udpDialerMap[context] = dialer
 	udpDialerAccess.Unlock()
 	cronet.EngineSetUdpDialer(e.ptr, udpDialerCallback, context, socketCloseCallback)
-	cronet.EngineSetDialerIdleCallback(e.ptr, dialerIdleCallback, context)
+	if !disableDialerIdleRegistrationForTesting {
+		cronet.EngineSetDialerIdleCallback(e.ptr, dialerIdleCallback, context)
+	}
 }
