@@ -71,12 +71,14 @@ func NewEngine() Engine {
 
 func (e Engine) Destroy() {
 	C.Cronet_Engine_Destroy(C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)))
-	dialerAccess.Lock()
-	delete(dialerMap, e.ptr)
-	dialerAccess.Unlock()
-	udpDialerAccess.Lock()
-	delete(udpDialerMap, e.ptr)
-	udpDialerAccess.Unlock()
+	if context, ok := releaseDialerContext(e.ptr); ok {
+		dialerAccess.Lock()
+		delete(dialerMap, context)
+		dialerAccess.Unlock()
+		udpDialerAccess.Lock()
+		delete(udpDialerMap, context)
+		udpDialerAccess.Unlock()
+	}
 }
 
 // StartWithParams starts Engine using given |params|. The engine must be started once
@@ -217,18 +219,21 @@ func (e Engine) CloseAllConnections() {
 func (e Engine) SetDialer(dialer Dialer) {
 	if dialer == nil {
 		C.Cronet_Engine_SetDialer(C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)), nil, nil)
-		dialerAccess.Lock()
-		delete(dialerMap, e.ptr)
-		dialerAccess.Unlock()
+		if context, ok := engineDialerContexts.Load(e.ptr); ok {
+			dialerAccess.Lock()
+			delete(dialerMap, context.(uintptr))
+			dialerAccess.Unlock()
+		}
 		return
 	}
+	context := dialerContextForEngine(e.ptr)
 	dialerAccess.Lock()
-	dialerMap[e.ptr] = dialer
+	dialerMap[context] = dialer
 	dialerAccess.Unlock()
 	C.Cronet_Engine_SetDialer(
 		C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)),
 		(*[0]byte)(C.cronetDialerCallback),
-		unsafe.Pointer(e.ptr),
+		unsafe.Pointer(context),
 	)
 }
 
@@ -240,18 +245,21 @@ func (e Engine) SetDialer(dialer Dialer) {
 func (e Engine) SetUDPDialer(dialer UDPDialer) {
 	if dialer == nil {
 		C.Cronet_Engine_SetUdpDialer(C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)), nil, nil, nil)
-		udpDialerAccess.Lock()
-		delete(udpDialerMap, e.ptr)
-		udpDialerAccess.Unlock()
+		if context, ok := engineDialerContexts.Load(e.ptr); ok {
+			udpDialerAccess.Lock()
+			delete(udpDialerMap, context.(uintptr))
+			udpDialerAccess.Unlock()
+		}
 		return
 	}
+	context := dialerContextForEngine(e.ptr)
 	udpDialerAccess.Lock()
-	udpDialerMap[e.ptr] = dialer
+	udpDialerMap[context] = dialer
 	udpDialerAccess.Unlock()
 	C.Cronet_Engine_SetUdpDialer(
 		C.Cronet_EnginePtr(unsafe.Pointer(e.ptr)),
 		(*[0]byte)(C.cronetUdpDialerCallback),
-		unsafe.Pointer(e.ptr),
+		unsafe.Pointer(context),
 		(*[0]byte)(C.cronetSocketCloseCallback),
 	)
 }
