@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -16,10 +18,63 @@ import (
 )
 
 var (
-	publishBranch      string
-	publishTargets     string
-	publishPreviousRef string
+	publishBranch           string
+	publishTargets          string
+	publishPreviousRef      string
+	publishArtifactManifest string
 )
+
+// controlledPublishTargets is the only publish set this repository may relabel.
+// A publish carries every other lib module at its previously published version,
+// so adding or omitting one target here would silently mislabel old binary bytes.
+var controlledPublishTargets = []string{
+	"android_amd64",
+	"android_arm64",
+	"darwin_arm64",
+	"ios_arm64",
+	"windows_amd64",
+}
+
+var controlledArtifactNames = map[string]string{
+	"android_amd64": "cronet-android-amd64",
+	"android_arm64": "cronet-android-arm64",
+	"darwin_arm64":  "cronet-darwin-arm64",
+	"ios_arm64":     "cronet-ios-arm64",
+	"windows_amd64": "cronet-windows-amd64",
+}
+
+var controlledNativeFiles = map[string]string{
+	"android_amd64": "lib/android_amd64/libcronet.a",
+	"android_arm64": "lib/android_arm64/libcronet.a",
+	"darwin_arm64":  "lib/darwin_arm64/libcronet.a",
+	"ios_arm64":     "lib/ios_arm64/libcronet.a",
+	"windows_amd64": "lib/windows_amd64/libcronet.dll",
+}
+
+// requiredControlledArtifactFiles is the minimum file shape emitted by
+// cmd/build-naive package for each controlled target. Checking these names in
+// addition to the hashed inventory catches an artifact that carries only the
+// large binary and silently inherits old headers or Go binding files.
+func requiredControlledArtifactFiles(target string) []string {
+	files := []string{
+		"include/bidirectional_stream_c.h",
+		"include/cronet.idl_c.h",
+		"include/cronet_c.h",
+		"include/cronet_export.h",
+		"include/dummy.go",
+		"include_cgo.go",
+		"lib/" + target + "/go.mod",
+		controlledNativeFiles[target],
+	}
+	if target == "windows_amd64" {
+		return append(files, "lib/"+target+"/libcronet.go")
+	}
+	return append(files,
+		"lib/"+target+"/libcronet_cgo.go",
+		"lib/"+target+"/libcronet_purego.go",
+		"lib_"+target+"_cgo.go",
+	)
+}
 
 var commandPublish = &cobra.Command{
 	Use:   "publish",
@@ -31,8 +86,9 @@ var commandPublish = &cobra.Command{
 
 func init() {
 	commandPublish.Flags().StringVar(&publishBranch, "branch", "go", "Target branch to publish to")
-	commandPublish.Flags().StringVar(&publishTargets, "targets", "", "Comma-separated lib target directories refreshed by this build; empty publishes every lib in the checkout")
+	commandPublish.Flags().StringVar(&publishTargets, "targets", "", "Comma-separated lib target directories refreshed by this build; must be the complete controlled jiejiebox set")
 	commandPublish.Flags().StringVar(&publishPreviousRef, "previous-ref", "", "Git ref of the previous published tree used for carried-over libs (default origin/<branch>)")
+	commandPublish.Flags().StringVar(&publishArtifactManifest, "artifact-manifest", "", "Verified artifact manifest emitted from the downloaded build artifacts (required)")
 	mainCommand.AddCommand(commandPublish)
 }
 
@@ -51,7 +107,22 @@ func publish() {
 	if err != nil {
 		log.Fatalf("invalid --targets: %v", err)
 	}
-	partialPublish := len(requestedTargets) > 0
+	if err := validateControlledPublishTargets(requestedTargets); err != nil {
+		log.Fatalf("refusing publish: %v", err)
+	}
+	manifestPath := strings.TrimSpace(publishArtifactManifest)
+	if manifestPath == "" {
+		log.Fatal("refusing publish: --artifact-manifest is required for the controlled target set")
+	}
+	if !filepath.IsAbs(manifestPath) {
+		manifestPath = filepath.Join(projectRoot, manifestPath)
+	}
+	if err := validateControlledArtifactManifest(manifestPath, projectRoot, mainCommit); err != nil {
+		log.Fatalf("refusing publish: invalid artifact manifest: %v", err)
+	}
+	// Empty --targets is rejected above. Every successful path is a controlled
+	// partial publish with an explicit five-target list.
+	partialPublish := true
 	previousRef := strings.TrimSpace(publishPreviousRef)
 	if partialPublish && previousRef == "" {
 		previousRef = "origin/" + publishBranch
@@ -101,12 +172,11 @@ func publish() {
 	// Use -f (force add) to include .gitignore'd files
 	runCommand(temporaryDirectory, "git", "add", "-f", "-A")
 
-	// The libraries this run actually rebuilt are the ones that differ from the parent commit. A
-	// profile publishes the whole module tree, so the commit is also the only place that records
-	// which targets are new in it and which are carried over from earlier builds.
-	refreshedTargets := requestedTargets
-	if !partialPublish {
-		refreshedTargets = changedLibraryTargets(temporaryDirectory)
+	// The manifest names five artifacts, but only files that truly differ from
+	// the previous published tree are refreshed. Refuse any drift before a push.
+	refreshedTargets := changedLibraryTargets(temporaryDirectory)
+	if err := validateRefreshedTargets(requestedTargets, refreshedTargets); err != nil {
+		log.Fatalf("refusing publish: %v", err)
 	}
 
 	commitMessage := fmt.Sprintf("Build from %s", mainCommit[:8])
@@ -114,8 +184,6 @@ func publish() {
 		commitMessage += "\n\nRebuilt native libraries: " + strings.Join(refreshedTargets, ", ")
 	}
 	runCommand(temporaryDirectory, "git", "commit", "-m", commitMessage)
-
-	runCommand(temporaryDirectory, "git", "push", "-f", "origin", "HEAD:refs/heads/"+publishBranch)
 
 	firstCommit := strings.TrimSpace(runCommandOutput(temporaryDirectory, "git", "rev-parse", "HEAD"))
 	commitTime := getCommitTime(temporaryDirectory, firstCommit)
@@ -127,6 +195,22 @@ func publish() {
 	// The lib submodules have no tags of their own - a tag such as v0.0.1-143.0.7499.109-2 belongs to
 	// the root module - so their canonical pseudo-version is always the v0.0.0 form.
 	libVersion := formatPseudoVersion(commitTime, firstCommit)
+
+	previousVersions, err := parseLibraryVersionsFromAllGoMod(filepath.Join(temporaryDirectory, "all", "go.mod"), modulePath)
+	if err != nil {
+		log.Fatalf("failed to read previous lib versions: %v", err)
+	}
+	libVersions, err := libraryVersionsForPublish(allTargets, refreshedTargets, libVersion, previousVersions)
+	if err != nil {
+		log.Fatalf("failed to build published lib versions: %v", err)
+	}
+	if err := validateLibraryVersionMapping(allTargets, refreshedTargets, libVersion, previousVersions, libVersions); err != nil {
+		log.Fatalf("refusing publish: %v", err)
+	}
+
+	// Nothing has been written to the remote until the artifact manifest, the
+	// real changed-target set and the complete per-library version mapping agree.
+	runCommand(temporaryDirectory, "git", "push", "-f", "origin", "HEAD:refs/heads/"+publishBranch)
 
 	// The root module does carry tags, so its pseudo-version has to be built on the highest tag that is
 	// reachable from the commit. v0.0.0-<time>-<sha> is not that version: it sorts *below* the
@@ -145,32 +229,12 @@ func publish() {
 		log.Fatal("no lib directories found")
 	}
 
-	libVersions := make(map[string]string, len(allTargets))
-	if partialPublish {
-		previousVersions, err := parseLibraryVersionsFromAllGoMod(filepath.Join(temporaryDirectory, "all", "go.mod"), modulePath)
-		if err != nil {
-			log.Fatalf("failed to read previous lib versions: %v", err)
-		}
-		libVersions, err = libraryVersionsForPublish(allTargets, requestedTargets, libVersion, previousVersions)
-		if err != nil {
-			log.Fatalf("failed to build published lib versions: %v", err)
-		}
-	} else {
-		for _, target := range allTargets {
-			libVersions[target] = libVersion
-		}
-	}
-
 	generateAllPackage(temporaryDirectory, modulePath, rootVersion, allTargets, libVersions)
 
 	// Pin every lib submodule at the root module version it is published with. The submodules do not
 	// import the root module, but a consumer that fetches a lib module alone then still sees which
 	// binding release it belongs to.
-	updatedTargets := requestedTargets
-	if !partialPublish {
-		updatedTargets = allTargets
-	}
-	fixLibSubmoduleVersions(libDirectory, updatedTargets, rootVersion)
+	fixLibSubmoduleVersions(libDirectory, refreshedTargets, rootVersion)
 
 	allDirectory := filepath.Join(temporaryDirectory, "all")
 	runGoModTidy(allDirectory, environment)
@@ -221,6 +285,176 @@ func parsePublishTargets(raw string) ([]string, error) {
 	}
 	sort.Strings(targets)
 	return targets, nil
+}
+
+// validateControlledPublishTargets is the command-line gate for the `go`
+// branch. The five targets are the only sources this fork has repeatedly built
+// and verified; carrying any other set risks assigning the new pseudo-version
+// to old native bytes.
+func validateControlledPublishTargets(requested []string) error {
+	if len(requested) == 0 {
+		return fmt.Errorf("--targets is required; publishing every lib in the checkout is refused")
+	}
+	// parsePublishTargets sorts, but accept an unsorted explicit list from direct
+	// callers/tests too and compare the set.
+	sortedRequested := append([]string(nil), requested...)
+	sort.Strings(sortedRequested)
+	if strings.Join(sortedRequested, ",") != strings.Join(controlledPublishTargets, ",") {
+		return fmt.Errorf("--targets must be exactly the complete controlled jiejiebox set %q, got %q",
+			strings.Join(controlledPublishTargets, ","), strings.Join(sortedRequested, ","))
+	}
+	return nil
+}
+
+func validateRefreshedTargets(requested, actualChanged []string) error {
+	want := append([]string(nil), requested...)
+	got := append([]string(nil), actualChanged...)
+	sort.Strings(want)
+	sort.Strings(got)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		return fmt.Errorf("artifact manifest requests targets %q, but staged artifacts actually refresh %q",
+			strings.Join(want, ","), strings.Join(got, ","))
+	}
+	return nil
+}
+
+type artifactManifestFile struct {
+	SHA256 string `json:"sha256"`
+	Bytes  int64  `json:"bytes"`
+}
+
+type artifactManifestEntry struct {
+	Artifact string                          `json:"artifact"`
+	Target   string                          `json:"target"`
+	Files    map[string]artifactManifestFile `json:"files"`
+}
+
+type controlledArtifactManifest struct {
+	SchemaVersion    int                     `json:"schema_version"`
+	Profile          string                  `json:"profile"`
+	SourceCommit     string                  `json:"source_commit"`
+	ChromiumBaseline string                  `json:"chromium_baseline"`
+	Artifacts        []artifactManifestEntry `json:"artifacts"`
+}
+
+func validateControlledArtifactManifest(manifestPath, projectRoot, expectedCommit string) error {
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return fmt.Errorf("read manifest: %w", err)
+	}
+	var manifest controlledArtifactManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return fmt.Errorf("decode manifest: %w", err)
+	}
+	if manifest.SchemaVersion != 1 {
+		return fmt.Errorf("unsupported schema_version %d", manifest.SchemaVersion)
+	}
+	if manifest.Profile != "jiejiebox" {
+		return fmt.Errorf("profile %q is build-only; only profile jiejiebox may publish the controlled set", manifest.Profile)
+	}
+	source := strings.ToLower(manifest.SourceCommit)
+	sourceBytes, decodeErr := hex.DecodeString(source)
+	if decodeErr != nil || len(sourceBytes) != 20 || len(manifest.SourceCommit) != 40 {
+		return fmt.Errorf("source_commit %q is not a full 40-hex commit", manifest.SourceCommit)
+	}
+	if source != strings.ToLower(expectedCommit) {
+		return fmt.Errorf("source_commit %s does not match checked-out source %s", manifest.SourceCommit, expectedCommit)
+	}
+	if strings.TrimSpace(manifest.ChromiumBaseline) == "" {
+		return fmt.Errorf("chromium_baseline is empty")
+	}
+	if len(manifest.Artifacts) != len(controlledPublishTargets) {
+		return fmt.Errorf("manifest carries %d artifacts, need exactly %d controlled targets", len(manifest.Artifacts), len(controlledPublishTargets))
+	}
+	entered := make(map[string]bool, len(manifest.Artifacts))
+	for _, artifact := range manifest.Artifacts {
+		if entered[artifact.Target] {
+			return fmt.Errorf("target %q appears more than once", artifact.Target)
+		}
+		wantArtifact, allowed := controlledArtifactNames[artifact.Target]
+		if !allowed {
+			return fmt.Errorf("unexpected target %q", artifact.Target)
+		}
+		entered[artifact.Target] = true
+		if artifact.Artifact != wantArtifact {
+			return fmt.Errorf("target %s names artifact %q, want %q", artifact.Target, artifact.Artifact, wantArtifact)
+		}
+		requiredNative, ok := artifact.Files[controlledNativeFiles[artifact.Target]]
+		if !ok {
+			return fmt.Errorf("target %s is a partial artifact: missing required native payload %s", artifact.Target, controlledNativeFiles[artifact.Target])
+		}
+		if requiredNative.Bytes < 1024*1024 {
+			return fmt.Errorf("target %s native payload is too small: %d bytes", artifact.Target, requiredNative.Bytes)
+		}
+		for _, requiredFile := range requiredControlledArtifactFiles(artifact.Target) {
+			if _, ok := artifact.Files[requiredFile]; !ok {
+				return fmt.Errorf("target %s is a partial artifact: manifest is missing required file %s", artifact.Target, requiredFile)
+			}
+		}
+		if len(artifact.Files) == 0 {
+			return fmt.Errorf("target %s has an empty artifact manifest", artifact.Target)
+		}
+		for relative, recorded := range artifact.Files {
+			if relative == "" || strings.HasPrefix(relative, "/") || strings.Contains(relative, `\`) {
+				return fmt.Errorf("target %s has unsafe artifact path %q", artifact.Target, relative)
+			}
+			for _, component := range strings.Split(relative, "/") {
+				if component == "" || component == "." || component == ".." {
+					return fmt.Errorf("target %s has unsafe artifact path %q", artifact.Target, relative)
+				}
+			}
+			if strings.HasPrefix(relative, "lib/") && !strings.HasPrefix(relative, "lib/"+artifact.Target+"/") {
+				return fmt.Errorf("target %s manifest lists another target's path %q", artifact.Target, relative)
+			}
+			digest, err := hex.DecodeString(recorded.SHA256)
+			if err != nil || len(digest) != sha256.Size {
+				return fmt.Errorf("target %s file %s has invalid sha256 %q", artifact.Target, relative, recorded.SHA256)
+			}
+			path := filepath.Join(projectRoot, filepath.FromSlash(relative))
+			contents, err := os.ReadFile(path)
+			if err != nil {
+				return fmt.Errorf("target %s is a partial artifact: cannot read %s: %w", artifact.Target, relative, err)
+			}
+			if int64(len(contents)) != recorded.Bytes {
+				return fmt.Errorf("target %s file %s has %d bytes, manifest says %d", artifact.Target, relative, len(contents), recorded.Bytes)
+			}
+			actual := sha256.Sum256(contents)
+			if !strings.EqualFold(hex.EncodeToString(actual[:]), recorded.SHA256) {
+				return fmt.Errorf("target %s file %s SHA-256 mismatch: got %x, manifest says %s", artifact.Target, relative, actual, recorded.SHA256)
+			}
+		}
+	}
+	for _, target := range controlledPublishTargets {
+		if !entered[target] {
+			return fmt.Errorf("manifest is missing required target %s", target)
+		}
+	}
+	return nil
+}
+
+func validateLibraryVersionMapping(allTargets, refreshed []string, newVersion string, previous, actual map[string]string) error {
+	expected, err := libraryVersionsForPublish(allTargets, refreshed, newVersion, previous)
+	if err != nil {
+		return err
+	}
+	if len(actual) != len(allTargets) {
+		return fmt.Errorf("version mapping has %d entries for %d lib targets", len(actual), len(allTargets))
+	}
+	for _, target := range allTargets {
+		if actual[target] != expected[target] {
+			return fmt.Errorf("lib/%s maps to %q, want %q (refreshed=%t)", target, actual[target], expected[target], containsTarget(refreshed, target))
+		}
+	}
+	return nil
+}
+
+func containsTarget(targets []string, target string) bool {
+	for _, candidate := range targets {
+		if candidate == target {
+			return true
+		}
+	}
+	return false
 }
 
 func libTargetDirectories(directory string) ([]string, error) {

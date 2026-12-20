@@ -13,7 +13,7 @@ on:
         options: [main, jiejiebox, full]
         default: main
       publish:
-        description: 'Publish the built libraries to the consuming branch (manual runs publish only when this is on)'
+        description: 'Publish the built libraries to the consuming branch (only explicit workflow_dispatch with profile=jiejiebox and this on may publish)'
         type: boolean
         default: false
       reuse_run_id:
@@ -776,12 +776,16 @@ jobs:
           if-no-files-found: warn
 
   publish:
-    # A push publishes the daily profile. A manual run publishes only when asked: a dispatch that
-    # silently moved the consuming branch would be a build that changes other repositories as a
-    # side effect.
+    # Building and publishing are separate decisions. A push event never publishes:
+    # only an explicit manual dispatch of the complete controlled jiejiebox profile
+    # may relabel the five native libraries that JiejieBox consumes. The legacy
+    # main/full profiles remain build-only; publishing them would assign one new
+    # version to old carried-over bytes.
     if: |
       always() && !cancelled() && !contains(needs.*.result, 'failure')
-      && (github.event_name == 'push' || inputs.publish)
+      && github.event_name == 'workflow_dispatch'
+      && inputs.publish
+      && inputs.profile == 'jiejiebox'
       && !contains(github.event.head_commit.message, '[skip publish]')
     needs: [plan, linux, linux-musl, darwin, windows, android, integration-test]
     runs-on: ubuntu-22.04
@@ -881,6 +885,7 @@ jobs:
           echo "naiveproxy:    $(git ls-tree HEAD naiveproxy | awk '{print $3}')"
           python3 - "${{ inputs.profile || 'main' }}" <<'PY'
           import hashlib
+          import json
           import os
           import struct
           import sys
@@ -913,6 +918,7 @@ jobs:
 
           failures = []
           versions = {}
+          manifest_artifacts = []
 
 
           def ar_members(data):
@@ -977,6 +983,17 @@ jobs:
               if not os.path.isdir(root):
                   failures.append(f"{artifact}: the job produced no artifact in this run")
                   continue
+              artifact_files = {}
+              for walk_root, _, walk_files in os.walk(root):
+                  for name in walk_files:
+                      full_path = os.path.join(walk_root, name)
+                      relative_path = os.path.relpath(full_path, root).replace(os.sep, "/")
+                      with open(full_path, "rb") as handle:
+                          payload = handle.read()
+                      artifact_files[relative_path] = {
+                          "sha256": hashlib.sha256(payload).hexdigest(),
+                          "bytes": len(payload),
+                      }
               for name in files:
                   path = os.path.join(root, directory, name)
                   if not os.path.isfile(path):
@@ -1009,6 +1026,20 @@ jobs:
                           break
                   else:
                       failures.append(f"{artifact}: {version_file} has no Version constant")
+              manifest_artifacts.append({
+                  "artifact": artifact,
+                  "target": directory.split("/", 1)[1],
+                  "files": artifact_files,
+              })
+
+          if profile == "jiejiebox":
+              actual_artifacts = sorted(
+                  name for name in os.listdir("artifacts")
+                  if os.path.isdir(os.path.join("artifacts", name))
+              )
+              expected_artifacts = sorted(item[0] for item in promises)
+              if actual_artifacts != expected_artifacts:
+                  failures.append(f"artifact set mismatch: got {actual_artifacts}, want {expected_artifacts}")
 
           if len(set(versions.values())) > 1:
               failures.append(f"the artifacts are not from one Chromium baseline: {versions}")
@@ -1020,6 +1051,18 @@ jobs:
               for failure in failures:
                   print(f"  - {failure}", file=sys.stderr)
               raise SystemExit(1)
+          if profile == "jiejiebox":
+              baseline = next(iter(versions.values()))
+              with open("cronet-artifacts-manifest.json", "w", encoding="utf-8") as handle:
+                  json.dump({
+                      "schema_version": 1,
+                      "profile": profile,
+                      "source_commit": os.environ["GITHUB_SHA"],
+                      "chromium_baseline": baseline,
+                      "artifacts": manifest_artifacts,
+                  }, handle, indent=2, sort_keys=True)
+                  handle.write("\n")
+              print("wrote controlled artifact manifest for the five promised targets")
           print("every promised target is present, native, and of the expected architecture")
           PY
 
@@ -1065,11 +1108,14 @@ jobs:
       - name: Publish
         run: |
           set -euo pipefail
-          extra=()
-          if [ "${{ inputs.profile || 'main' }}" = "jiejiebox" ]; then
-            extra+=(--targets "android_arm64,android_amd64,windows_amd64,darwin_arm64,ios_arm64")
-            extra+=(--previous-ref "origin/${TARGET_BRANCH}")
+          if [ "${{ inputs.profile || 'main' }}" != "jiejiebox" ]; then
+            echo "FAIL: publish is restricted to the explicit complete jiejiebox profile" >&2
+            exit 1
           fi
+          extra=()
+          extra+=(--targets "android_arm64,android_amd64,windows_amd64,darwin_arm64,ios_arm64")
+          extra+=(--previous-ref "origin/${TARGET_BRANCH}")
+          extra+=(--artifact-manifest cronet-artifacts-manifest.json)
           go run ./cmd/build-naive publish --branch "${TARGET_BRANCH}" "${extra[@]}"
 
       - name: Record the published revision
