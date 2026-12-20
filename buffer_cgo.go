@@ -22,6 +22,10 @@ func (b Buffer) Destroy() {
 // InitWithDataAndCallback initialize Buffer with raw buffer |data| of |size| allocated by the app.
 // The |callback| is invoked when buffer is destroyed.
 func (b Buffer) InitWithDataAndCallback(data []byte, callback BufferCallback) {
+	if len(data) == 0 {
+		C.Cronet_Buffer_InitWithDataAndCallback(C.Cronet_BufferPtr(unsafe.Pointer(b.ptr)), nil, 0, C.Cronet_BufferCallbackPtr(unsafe.Pointer(callback.ptr)))
+		return
+	}
 	C.Cronet_Buffer_InitWithDataAndCallback(C.Cronet_BufferPtr(unsafe.Pointer(b.ptr)), C.Cronet_RawDataPtr(unsafe.Pointer(&data[0])), C.uint64_t(len(data)), C.Cronet_BufferCallbackPtr(unsafe.Pointer(callback.ptr)))
 }
 

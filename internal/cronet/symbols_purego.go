@@ -312,19 +312,15 @@ var (
 	bidirectionalStreamCancel                        func(uintptr)
 )
 
-// GoString converts a C string pointer to a Go string.
-// Maximum string length is 64KB to prevent infinite loops on corrupted strings.
+// GoString converts a C string pointer to a Go string. Like C.GoString, it
+// copies the complete NUL-terminated string; native getters can return values
+// (such as experimental options) larger than any fixed arbitrary limit.
 func GoString(ptr uintptr) string {
 	if ptr == 0 {
 		return ""
 	}
-	const maxLength = 65536 // 64KB max string length
 	var length int
-	for length < maxLength {
-		b := *(*byte)(unsafe.Pointer(ptr + uintptr(length)))
-		if b == 0 {
-			break
-		}
+	for *(*byte)(unsafe.Pointer(ptr + uintptr(length))) != 0 {
 		length++
 	}
 	if length == 0 {

@@ -627,6 +627,60 @@ func UrlResponseInfoReceivedByteCountGet(info uintptr) int64 {
 	return cronetUrlResponseInfoReceivedByteCountGet(info)
 }
 
+func UrlResponseInfoUrlSet(info uintptr, url string) {
+	ptr, backing := CString(url)
+	cronetUrlResponseInfoUrlSet(info, ptr)
+	runtime.KeepAlive(backing)
+}
+
+func UrlResponseInfoUrlChainAdd(info uintptr, url string) {
+	ptr, backing := CString(url)
+	cronetUrlResponseInfoUrlChainAdd(info, ptr)
+	runtime.KeepAlive(backing)
+}
+
+func UrlResponseInfoUrlChainClear(info uintptr) {
+	cronetUrlResponseInfoUrlChainClear(info)
+}
+
+func UrlResponseInfoHttpStatusCodeSet(info uintptr, code int32) {
+	cronetUrlResponseInfoHttpStatusCodeSet(info, code)
+}
+
+func UrlResponseInfoHttpStatusTextSet(info uintptr, text string) {
+	ptr, backing := CString(text)
+	cronetUrlResponseInfoHttpStatusTextSet(info, ptr)
+	runtime.KeepAlive(backing)
+}
+
+func UrlResponseInfoAllHeadersListAdd(info, header uintptr) {
+	cronetUrlResponseInfoAllHeadersListAdd(info, header)
+}
+
+func UrlResponseInfoAllHeadersListClear(info uintptr) {
+	cronetUrlResponseInfoAllHeadersListClear(info)
+}
+
+func UrlResponseInfoWasCachedSet(info uintptr, cached bool) {
+	cronetUrlResponseInfoWasCachedSet(info, cached)
+}
+
+func UrlResponseInfoNegotiatedProtocolSet(info uintptr, protocol string) {
+	ptr, backing := CString(protocol)
+	cronetUrlResponseInfoNegotiatedProtocolSet(info, ptr)
+	runtime.KeepAlive(backing)
+}
+
+func UrlResponseInfoProxyServerSet(info uintptr, proxy string) {
+	ptr, backing := CString(proxy)
+	cronetUrlResponseInfoProxyServerSet(info, ptr)
+	runtime.KeepAlive(backing)
+}
+
+func UrlResponseInfoReceivedByteCountSet(info uintptr, count int64) {
+	cronetUrlResponseInfoReceivedByteCountSet(info, count)
+}
+
 // Error API
 
 func ErrorCreate() uintptr {
@@ -779,6 +833,10 @@ func PublicKeyPinsPinsSha256Size(pins uintptr) uint32 {
 
 func PublicKeyPinsPinsSha256At(pins uintptr, index uint32) string {
 	return GoString(cronetPublicKeyPinsPinsSha256At(pins, index))
+}
+
+func PublicKeyPinsPinsSha256Clear(pins uintptr) {
+	cronetPublicKeyPinsPinsSha256Clear(pins)
 }
 
 func PublicKeyPinsIncludeSubdomainsGet(pins uintptr) bool {
@@ -972,6 +1030,22 @@ func RequestFinishedInfoAnnotationsAt(info uintptr, index uint32) uintptr {
 
 func RequestFinishedInfoFinishedReasonGet(info uintptr) int32 {
 	return cronetRequestFinishedInfoFinishedReasonGet(info)
+}
+
+func RequestFinishedInfoMetricsSet(info, metrics uintptr) {
+	cronetRequestFinishedInfoMetricsSet(info, metrics)
+}
+
+func RequestFinishedInfoAnnotationsAdd(info, annotation uintptr) {
+	cronetRequestFinishedInfoAnnotationsAdd(info, annotation)
+}
+
+func RequestFinishedInfoAnnotationsClear(info uintptr) {
+	cronetRequestFinishedInfoAnnotationsClear(info)
+}
+
+func RequestFinishedInfoFinishedReasonSet(info uintptr, reason int32) {
+	cronetRequestFinishedInfoFinishedReasonSet(info, reason)
 }
 
 // RequestFinishedInfoListener API

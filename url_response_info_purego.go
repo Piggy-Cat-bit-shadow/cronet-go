@@ -57,3 +57,47 @@ func (i URLResponseInfo) ProxyServer() string {
 func (i URLResponseInfo) ReceivedByteCount() int64 {
 	return cronet.UrlResponseInfoReceivedByteCountGet(i.ptr)
 }
+
+func (i URLResponseInfo) SetURL(url string) {
+	cronet.UrlResponseInfoUrlSet(i.ptr, url)
+}
+
+func (i URLResponseInfo) AddURLChain(url string) {
+	cronet.UrlResponseInfoUrlChainAdd(i.ptr, url)
+}
+
+func (i URLResponseInfo) ClearURLChain() {
+	cronet.UrlResponseInfoUrlChainClear(i.ptr)
+}
+
+func (i URLResponseInfo) SetStatusCode(code int32) {
+	cronet.UrlResponseInfoHttpStatusCodeSet(i.ptr, code)
+}
+
+func (i URLResponseInfo) SetStatusText(text string) {
+	cronet.UrlResponseInfoHttpStatusTextSet(i.ptr, text)
+}
+
+func (i URLResponseInfo) AddHeader(header HTTPHeader) {
+	cronet.UrlResponseInfoAllHeadersListAdd(i.ptr, header.ptr)
+}
+
+func (i URLResponseInfo) ClearHeaders() {
+	cronet.UrlResponseInfoAllHeadersListClear(i.ptr)
+}
+
+func (i URLResponseInfo) SetCached(cached bool) {
+	cronet.UrlResponseInfoWasCachedSet(i.ptr, cached)
+}
+
+func (i URLResponseInfo) SetNegotiatedProtocol(protocol string) {
+	cronet.UrlResponseInfoNegotiatedProtocolSet(i.ptr, protocol)
+}
+
+func (i URLResponseInfo) SetProxyServer(proxy string) {
+	cronet.UrlResponseInfoProxyServerSet(i.ptr, proxy)
+}
+
+func (i URLResponseInfo) SetReceivedByteCount(count int64) {
+	cronet.UrlResponseInfoReceivedByteCountSet(i.ptr, count)
+}
