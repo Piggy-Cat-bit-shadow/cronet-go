@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -47,6 +49,11 @@ func (p EngineParams) SetExperimentalOption(key string, value any) error {
 	if options != "" {
 		if err := json.Unmarshal([]byte(options), &experimentalOptions); err != nil {
 			return err
+		}
+		// JSON "null" is valid input for Unmarshal and resets the map to nil.
+		// Without restoring an empty map the assignment below would panic.
+		if experimentalOptions == nil {
+			experimentalOptions = make(map[string]any)
 		}
 	}
 
@@ -203,9 +210,67 @@ func (p EngineParams) SetDNSServerOverride(nameservers []string) error {
 	if len(nameservers) == 0 {
 		return p.SetExperimentalOption("DnsServerOverride", nil)
 	}
+	if err := validateDNSServerOverrides(nameservers); err != nil {
+		return err
+	}
 	return p.SetExperimentalOption("DnsServerOverride", map[string]any{
 		"nameservers": nameservers,
 	})
+}
+
+// validateDNSServerOverrides rejects entries the native DnsServerOverride
+// parser (net::ParseHostAndPort + net::IPAddress::FromIPLiteral) would silently
+// skip. A caller that receives a nil error must not end up with the override
+// disabled: with AsyncDNS=true the built-in resolver would then use the system
+// DNS configuration instead of the requested nameserver.
+//
+// Accepted spellings mirror the native parser: "ip", "ip:port", "[ipv6]",
+// "[ipv6]:port"; a missing port means 53. Hostnames and scoped IPv6 literals
+// are not IP literals and are rejected the same way native rejects them.
+func validateDNSServerOverrides(nameservers []string) error {
+	for _, server := range nameservers {
+		host := server
+		switch {
+		case strings.HasPrefix(server, "["):
+			rest, after, found := strings.Cut(server[1:], "]")
+			if !found {
+				return fmt.Errorf("invalid DNS nameserver %q: missing closing ']'", server)
+			}
+			host = rest
+			if after != "" {
+				if !strings.HasPrefix(after, ":") {
+					return fmt.Errorf("invalid DNS nameserver %q: unexpected text after ']'", server)
+				}
+				if err := validateDNSServerPort(after[1:]); err != nil {
+					return fmt.Errorf("invalid DNS nameserver %q: %w", server, err)
+				}
+			}
+		case strings.Count(server, ":") == 1:
+			var port string
+			host, port, _ = strings.Cut(server, ":")
+			if err := validateDNSServerPort(port); err != nil {
+				return fmt.Errorf("invalid DNS nameserver %q: %w", server, err)
+			}
+		default:
+			// A bare IPv4 or IPv6 literal (or something that is neither).
+		}
+		address, err := netip.ParseAddr(host)
+		if err != nil || address.Zone() != "" {
+			return fmt.Errorf("invalid DNS nameserver %q: %q is not an IP literal", server, host)
+		}
+	}
+	return nil
+}
+
+func validateDNSServerPort(port string) error {
+	if port == "" {
+		return fmt.Errorf("empty port")
+	}
+	value, err := strconv.Atoi(port)
+	if err != nil || value < 0 || value > 65535 {
+		return fmt.Errorf("port %q is not in [0, 65535]", port)
+	}
+	return nil
 }
 
 // SetHostResolverRules sets rules to override DNS resolution.
