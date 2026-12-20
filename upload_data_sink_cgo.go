@@ -8,6 +8,13 @@ package cronet
 import "C"
 import "unsafe"
 
+func (s UploadDataSink) Destroy() {
+	uploadDataSinkHandlerAccess.Lock()
+	delete(uploadDataSinkHandlerMap, s.ptr)
+	uploadDataSinkHandlerAccess.Unlock()
+	C.Cronet_UploadDataSink_Destroy(C.Cronet_UploadDataSinkPtr(unsafe.Pointer(s.ptr)))
+}
+
 // OnReadSucceeded
 //
 // Called by UploadDataProviderHandler when a read succeeds.

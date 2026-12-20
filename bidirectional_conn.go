@@ -164,7 +164,6 @@ func (e StreamEngine) CreateConn(ctx context.Context, l logger.ContextLogger, re
 	conn.stream = stream
 	conn.destroyStream = func() {
 		stream.Destroy()
-		cleanupBidirectionalStream(stream.ptr)
 	}
 	return conn
 }
@@ -236,9 +235,6 @@ func (c *BidirectionalConn) terminate(err error) bool {
 			c.destroyStream()
 		} else {
 			c.stream.Destroy()
-			if stream, ok := c.stream.(BidirectionalStream); ok {
-				cleanupBidirectionalStream(stream.ptr)
-			}
 		}
 	})
 	c.access.Unlock()

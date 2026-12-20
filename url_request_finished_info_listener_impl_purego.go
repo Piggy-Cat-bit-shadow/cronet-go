@@ -59,11 +59,7 @@ func (l URLRequestFinishedInfoListener) destroy() {
 	entry := urlRequestFinishedInfoListenerMap[l.ptr]
 	if entry != nil {
 		entry.destroyed.Store(true)
+		delete(urlRequestFinishedInfoListenerMap, l.ptr)
 	}
-	urlRequestFinishedInfoListenerAccess.Unlock()
-	cronet.RequestFinishedInfoListenerDestroy(l.ptr)
-	// Cleanup after C destroy
-	urlRequestFinishedInfoListenerAccess.Lock()
-	delete(urlRequestFinishedInfoListenerMap, l.ptr)
 	urlRequestFinishedInfoListenerAccess.Unlock()
 }

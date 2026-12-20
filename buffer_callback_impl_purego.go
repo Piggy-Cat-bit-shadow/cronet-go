@@ -37,9 +37,13 @@ func onBufferDestroyCallback(self, buffer uintptr) uintptr {
 	if entry.callback != nil {
 		entry.callback(BufferCallback{self}, Buffer{buffer})
 	}
-	// OnDestroy is the cleanup signal - safe to delete
+	// OnDestroy is the cleanup signal. Only drop the entry we actually
+	// dispatched: the callback may have destroyed this object and allocated a
+	// replacement that reuses the same native address.
 	bufferCallbackAccess.Lock()
-	delete(bufferCallbackMap, self)
+	if bufferCallbackMap[self] == entry {
+		delete(bufferCallbackMap, self)
+	}
 	bufferCallbackAccess.Unlock()
 	return 0
 }
@@ -55,10 +59,11 @@ func NewBufferCallback(callbackFunc BufferCallbackFunc) BufferCallback {
 }
 
 func (c BufferCallback) destroy() {
-	bufferCallbackAccess.RLock()
+	bufferCallbackAccess.Lock()
 	entry := bufferCallbackMap[c.ptr]
-	bufferCallbackAccess.RUnlock()
 	if entry != nil {
 		entry.destroyed.Store(true)
+		delete(bufferCallbackMap, c.ptr)
 	}
+	bufferCallbackAccess.Unlock()
 }

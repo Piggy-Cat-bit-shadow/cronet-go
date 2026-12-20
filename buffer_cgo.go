@@ -17,6 +17,9 @@ func NewBuffer() Buffer {
 
 func (b Buffer) Destroy() {
 	C.Cronet_Buffer_Destroy(C.Cronet_BufferPtr(unsafe.Pointer(b.ptr)))
+	bufferHandlerAccess.Lock()
+	delete(bufferHandlerMap, b.ptr)
+	bufferHandlerAccess.Unlock()
 }
 
 // InitWithDataAndCallback initialize Buffer with raw buffer |data| of |size| allocated by the app.

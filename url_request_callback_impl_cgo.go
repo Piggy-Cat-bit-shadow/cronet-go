@@ -53,20 +53,29 @@ func NewURLRequestCallback(handler URLRequestCallbackHandler) URLRequestCallback
 }
 
 func (c URLRequestCallback) Destroy() {
-	urlRequestCallbackAccess.RLock()
+	urlRequestCallbackAccess.Lock()
 	entry := urlRequestCallbackMap[c.ptr]
-	urlRequestCallbackAccess.RUnlock()
 	if entry != nil {
 		entry.destroyed.Store(true)
+		delete(urlRequestCallbackMap, c.ptr)
 	}
+	urlRequestCallbackAccess.Unlock()
 	C.Cronet_UrlRequestCallback_Destroy(C.Cronet_UrlRequestCallbackPtr(unsafe.Pointer(c.ptr)))
 }
 
-func instanceOfURLRequestCallback(self C.Cronet_UrlRequestCallbackPtr) URLRequestCallbackHandler {
+func urlRequestCallbackEntryFor(self C.Cronet_UrlRequestCallbackPtr) *urlRequestCallbackEntry {
 	urlRequestCallbackAccess.RLock()
-	defer urlRequestCallbackAccess.RUnlock()
 	entry := urlRequestCallbackMap[uintptr(unsafe.Pointer(self))]
+	urlRequestCallbackAccess.RUnlock()
 	if entry == nil || entry.destroyed.Load() {
+		return nil
+	}
+	return entry
+}
+
+func instanceOfURLRequestCallback(self C.Cronet_UrlRequestCallbackPtr) URLRequestCallbackHandler {
+	entry := urlRequestCallbackEntryFor(self)
+	if entry == nil {
 		return nil
 	}
 	return entry.handler
@@ -101,39 +110,45 @@ func cronetURLRequestCallbackOnReadCompleted(self C.Cronet_UrlRequestCallbackPtr
 
 //export cronetURLRequestCallbackOnSucceeded
 func cronetURLRequestCallbackOnSucceeded(self C.Cronet_UrlRequestCallbackPtr, request C.Cronet_UrlRequestPtr, info C.Cronet_UrlResponseInfoPtr) {
-	handler := instanceOfURLRequestCallback(self)
-	if handler == nil {
+	entry := urlRequestCallbackEntryFor(self)
+	if entry == nil {
 		return // Post-destroy callback, silently ignore
 	}
-	handler.OnSucceeded(URLRequestCallback{uintptr(unsafe.Pointer(self))}, URLRequest{uintptr(unsafe.Pointer(request))}, URLResponseInfo{uintptr(unsafe.Pointer(info))})
+	entry.handler.OnSucceeded(URLRequestCallback{uintptr(unsafe.Pointer(self))}, URLRequest{uintptr(unsafe.Pointer(request))}, URLResponseInfo{uintptr(unsafe.Pointer(info))})
 	// Terminal callback - safe to cleanup
-	cleanupURLRequestCallback(uintptr(unsafe.Pointer(self)))
+	cleanupURLRequestCallback(uintptr(unsafe.Pointer(self)), entry)
 }
 
 //export cronetURLRequestCallbackOnFailed
 func cronetURLRequestCallbackOnFailed(self C.Cronet_UrlRequestCallbackPtr, request C.Cronet_UrlRequestPtr, info C.Cronet_UrlResponseInfoPtr, error C.Cronet_ErrorPtr) {
-	handler := instanceOfURLRequestCallback(self)
-	if handler == nil {
+	entry := urlRequestCallbackEntryFor(self)
+	if entry == nil {
 		return // Post-destroy callback, silently ignore
 	}
-	handler.OnFailed(URLRequestCallback{uintptr(unsafe.Pointer(self))}, URLRequest{uintptr(unsafe.Pointer(request))}, URLResponseInfo{uintptr(unsafe.Pointer(info))}, Error{uintptr(unsafe.Pointer(error))})
+	entry.handler.OnFailed(URLRequestCallback{uintptr(unsafe.Pointer(self))}, URLRequest{uintptr(unsafe.Pointer(request))}, URLResponseInfo{uintptr(unsafe.Pointer(info))}, Error{uintptr(unsafe.Pointer(error))})
 	// Terminal callback - safe to cleanup
-	cleanupURLRequestCallback(uintptr(unsafe.Pointer(self)))
+	cleanupURLRequestCallback(uintptr(unsafe.Pointer(self)), entry)
 }
 
 //export cronetURLRequestCallbackOnCanceled
 func cronetURLRequestCallbackOnCanceled(self C.Cronet_UrlRequestCallbackPtr, request C.Cronet_UrlRequestPtr, info C.Cronet_UrlResponseInfoPtr) {
-	handler := instanceOfURLRequestCallback(self)
-	if handler == nil {
+	entry := urlRequestCallbackEntryFor(self)
+	if entry == nil {
 		return // Post-destroy callback, silently ignore
 	}
-	handler.OnCanceled(URLRequestCallback{uintptr(unsafe.Pointer(self))}, URLRequest{uintptr(unsafe.Pointer(request))}, URLResponseInfo{uintptr(unsafe.Pointer(info))})
+	entry.handler.OnCanceled(URLRequestCallback{uintptr(unsafe.Pointer(self))}, URLRequest{uintptr(unsafe.Pointer(request))}, URLResponseInfo{uintptr(unsafe.Pointer(info))})
 	// Terminal callback - safe to cleanup
-	cleanupURLRequestCallback(uintptr(unsafe.Pointer(self)))
+	cleanupURLRequestCallback(uintptr(unsafe.Pointer(self)), entry)
 }
 
-func cleanupURLRequestCallback(ptr uintptr) {
+// cleanupURLRequestCallback removes only the entry that actually handled the
+// terminal callback. A handler is allowed to destroy its callback and allocate
+// a new one; the native allocator can hand out the same address again, so an
+// unconditional delete would remove the new callback's registration.
+func cleanupURLRequestCallback(ptr uintptr, entry *urlRequestCallbackEntry) {
 	urlRequestCallbackAccess.Lock()
-	delete(urlRequestCallbackMap, ptr)
+	if urlRequestCallbackMap[ptr] == entry {
+		delete(urlRequestCallbackMap, ptr)
+	}
 	urlRequestCallbackAccess.Unlock()
 }
