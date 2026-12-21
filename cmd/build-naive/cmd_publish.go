@@ -22,6 +22,7 @@ var (
 	publishTargets          string
 	publishPreviousRef      string
 	publishArtifactManifest string
+	publishGoOnly           bool
 )
 
 // controlledPublishTargets is the only publish set this repository may relabel.
@@ -89,6 +90,7 @@ func init() {
 	commandPublish.Flags().StringVar(&publishTargets, "targets", "", "Comma-separated lib target directories refreshed by this build; must be the complete controlled jiejiebox set")
 	commandPublish.Flags().StringVar(&publishPreviousRef, "previous-ref", "", "Git ref of the previous published tree used for carried-over libs (default origin/<branch>)")
 	commandPublish.Flags().StringVar(&publishArtifactManifest, "artifact-manifest", "", "Verified artifact manifest emitted from the downloaded build artifacts (required)")
+	commandPublish.Flags().BoolVar(&publishGoOnly, "go-only", false, "Publish only a root Go source update: require unchanged native inputs and byte-identical controlled native payloads versus the previous published tree, and keep all existing lib versions")
 	mainCommand.AddCommand(commandPublish)
 }
 
@@ -141,6 +143,14 @@ func publish() {
 				previousRef, previousCommit, publishBranch, expectedPreviousTip)
 		}
 	}
+	if publishGoOnly {
+		if expectedPreviousTip == "" {
+			log.Fatal("refusing go-only publish: no previous published tree is available for native identity proof")
+		}
+		if err := validateGoOnlyPublishEvidence(projectRoot, mainCommit, previousRef, manifestPath); err != nil {
+			log.Fatalf("refusing go-only publish: %v", err)
+		}
+	}
 
 	temporaryDirectory, err := os.MkdirTemp("", "cronet-go-publish-")
 	if err != nil {
@@ -169,11 +179,19 @@ func publish() {
 		if err := validatePublishTargets(availableTargets, requestedTargets); err != nil {
 			log.Fatalf("invalid --targets: %v", err)
 		}
-		for _, target := range requestedTargets {
-			copyDirectory(filepath.Join(projectRoot, "lib", target), filepath.Join(temporaryDirectory, "lib", target))
+		if publishGoOnly {
+			// The proof above requires the freshly built controlled native
+			// payloads to be byte-identical to previousRef. Do not overlay the
+			// re-generated metadata/headers: a go-only update changes only the
+			// root module source and keeps the existing lib modules untouched.
+			log.Print("Go-only publish: retaining previous published lib/include tree")
+		} else {
+			for _, target := range requestedTargets {
+				copyDirectory(filepath.Join(projectRoot, "lib", target), filepath.Join(temporaryDirectory, "lib", target))
+			}
+			copyDirectory(filepath.Join(projectRoot, "include"), filepath.Join(temporaryDirectory, "include"))
+			copyFile(filepath.Join(projectRoot, "include_cgo.go"), filepath.Join(temporaryDirectory, "include_cgo.go"))
 		}
-		copyDirectory(filepath.Join(projectRoot, "include"), filepath.Join(temporaryDirectory, "include"))
-		copyFile(filepath.Join(projectRoot, "include_cgo.go"), filepath.Join(temporaryDirectory, "include_cgo.go"))
 	} else {
 		copyDirectory(filepath.Join(projectRoot, "lib"), filepath.Join(temporaryDirectory, "lib"))
 		copyDirectory(filepath.Join(projectRoot, "include"), filepath.Join(temporaryDirectory, "include"))
@@ -186,15 +204,26 @@ func publish() {
 	// The manifest names five artifacts, but only files that truly differ from
 	// the previous published tree are refreshed. Refuse any drift before a push.
 	refreshedTargets := changedLibraryTargetsFrom(temporaryDirectory, previousRef)
-	if err := validateRefreshedTargets(requestedTargets, refreshedTargets); err != nil {
-		log.Fatalf("refusing publish: %v", err)
-	}
-	if err := validateNativeRefreshEvidence(temporaryDirectory, previousRef); err != nil {
-		log.Fatalf("refusing publish: %v", err)
+	if publishGoOnly {
+		if len(refreshedTargets) != 0 {
+			log.Fatalf("refusing go-only publish: staged changes under lib targets %s; native libraries must stay at %s", strings.Join(refreshedTargets, ", "), previousRef)
+		}
+		if err := validateGoOnlyStagedTree(temporaryDirectory, previousRef); err != nil {
+			log.Fatalf("refusing go-only publish: %v", err)
+		}
+	} else {
+		if err := validateRefreshedTargets(requestedTargets, refreshedTargets); err != nil {
+			log.Fatalf("refusing publish: %v", err)
+		}
+		if err := validateNativeRefreshEvidence(temporaryDirectory, previousRef); err != nil {
+			log.Fatalf("refusing publish: %v", err)
+		}
 	}
 
 	commitMessage := fmt.Sprintf("Build from %s", mainCommit[:8])
-	if len(refreshedTargets) > 0 {
+	if publishGoOnly {
+		commitMessage += "\n\nGo-only update: native libraries, include files and lib module versions unchanged from " + previousRef
+	} else if len(refreshedTargets) > 0 {
 		commitMessage += "\n\nRebuilt native libraries: " + strings.Join(refreshedTargets, ", ")
 	}
 	runCommand(temporaryDirectory, "git", "commit", "-m", commitMessage)
@@ -243,7 +272,11 @@ func publish() {
 	// computes the canonical version and, in doing so, proves the pushed commit is fetchable.
 	rootVersion := resolveModuleVersion(temporaryDirectory, environment, modulePath, firstCommit)
 
-	log.Printf("First commit: %s, root module %s, lib submodules %s", firstCommit[:12], rootVersion, libVersion)
+	if publishGoOnly {
+		log.Printf("First commit: %s, root module %s, existing lib versions retained", firstCommit[:12], rootVersion)
+	} else {
+		log.Printf("First commit: %s, root module %s, lib submodules %s", firstCommit[:12], rootVersion, libVersion)
+	}
 
 	// === Step 2: Generate and push all package ===
 	log.Print("Step 2: Generating all package...")
@@ -255,10 +288,15 @@ func publish() {
 
 	generateAllPackage(temporaryDirectory, modulePath, rootVersion, allTargets, libVersions)
 
-	// Pin every lib submodule at the root module version it is published with. The submodules do not
-	// import the root module, but a consumer that fetches a lib module alone then still sees which
-	// binding release it belongs to.
-	fixLibSubmoduleVersions(libDirectory, refreshedTargets, rootVersion)
+	// Pin every refreshed lib submodule at the root module version it is published with. The submodules
+	// do not import the root module, but a consumer that fetches a lib module alone then still sees
+	// which binding release it belongs to. A go-only update leaves every lib module exactly as it
+	// was published: changing a go.mod inside an already versioned module would mutate its identity.
+	if publishGoOnly {
+		log.Print("Go-only publish: keeping all existing lib submodule files and versions")
+	} else {
+		fixLibSubmoduleVersions(libDirectory, refreshedTargets, rootVersion)
+	}
 
 	allDirectory := filepath.Join(temporaryDirectory, "all")
 	runGoModTidy(allDirectory, environment)
@@ -295,7 +333,11 @@ func publish() {
 
 	log.Printf("Published %s branch at %s", publishBranch, secondCommit)
 	log.Printf("  root module %s", publishedVersion)
-	log.Printf("  lib submodules %s", libVersion)
+	if publishGoOnly {
+		log.Print("  go-only update: existing lib submodule versions retained")
+	} else {
+		log.Printf("  lib submodules %s", libVersion)
+	}
 	log.Printf("  native targets: %s", strings.Join(allTargets, " "))
 	if len(refreshedTargets) > 0 {
 		log.Printf("  rebuilt in this run: %s", strings.Join(refreshedTargets, " "))
@@ -1015,6 +1057,103 @@ func validateNativeRefreshEvidence(directory, previousRef string) error {
 		}
 	}
 	return nil
+}
+
+// controlledNativeInputPaths are the source/build inputs that determine the
+// native archive bytes. The reusable-artifact workflow compares exactly these
+// paths; a go-only publish additionally requires that they match the previous
+// published go tree, not merely the seed workflow run.
+var controlledNativeInputPaths = []string{
+	"naiveproxy",
+	"cmd/build-naive/cmd_build.go",
+	"cmd/build-naive/cmd.go",
+}
+
+// validateGoOnlyPublishEvidence is the narrow, explicit proof for a root Go
+// source update without rebuilding any native library. It is intentionally not
+// a relaxation of validateNativeRefreshEvidence: the normal path still rejects
+// every byte-identical native payload. This proof accepts only the complete
+// controlled set when both its source/build inputs and every native payload
+// are exactly those of the previous published go tree. The caller has already
+// validated the manifest's source commit and hashes against the checked-out
+// artifact files.
+func validateGoOnlyPublishEvidence(directory, mainCommit, previousRef, manifestPath string) error {
+	diffArgs := []string{"diff", "--quiet", "--no-renames", previousRef, mainCommit, "--"}
+	diffArgs = append(diffArgs, controlledNativeInputPaths...)
+	command := exec.Command("git", diffArgs...)
+	command.Dir = directory
+	err := command.Run()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+			return fmt.Errorf("go-only publish requires native inputs (%s) unchanged from previous published ref %s",
+				strings.Join(controlledNativeInputPaths, ", "), previousRef)
+		}
+		return fmt.Errorf("cannot compare native inputs with %s: %v", previousRef, err)
+	}
+
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return fmt.Errorf("read manifest: %w", err)
+	}
+	var manifest controlledArtifactManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return fmt.Errorf("decode manifest: %w", err)
+	}
+	if !strings.EqualFold(manifest.SourceCommit, mainCommit) {
+		return fmt.Errorf("manifest source_commit %s does not match checked-out source %s", manifest.SourceCommit, mainCommit)
+	}
+	byTarget := make(map[string]artifactManifestEntry, len(manifest.Artifacts))
+	for _, artifact := range manifest.Artifacts {
+		byTarget[artifact.Target] = artifact
+	}
+	for _, target := range controlledPublishTargets {
+		artifact, ok := byTarget[target]
+		if !ok {
+			return fmt.Errorf("go-only publish manifest is missing controlled target %s", target)
+		}
+		nativePath := controlledNativeFiles[target]
+		recorded, ok := artifact.Files[nativePath]
+		if !ok {
+			return fmt.Errorf("go-only publish manifest for %s is missing native payload %s", target, nativePath)
+		}
+		previous, err := gitBlobAtRef(directory, previousRef, nativePath)
+		if err != nil {
+			return err
+		}
+		digest := sha256.Sum256(previous)
+		if recorded.Bytes != int64(len(previous)) || !strings.EqualFold(recorded.SHA256, hex.EncodeToString(digest[:])) {
+			return fmt.Errorf("go-only publish requires %s native payload %s to match previous published %s exactly; manifest reports %d bytes sha256 %s",
+				target, nativePath, previousRef, recorded.Bytes, recorded.SHA256)
+		}
+	}
+	return nil
+}
+
+// validateGoOnlyStagedTree keeps the first go-only commit limited to the root
+// Go source. Everything that belongs to the native/binding release is restored
+// from previousRef and must remain byte-identical there before generation.
+func validateGoOnlyStagedTree(directory, previousRef string) error {
+	command := exec.Command("git", "diff", "--cached", "--name-only", "--no-renames", previousRef, "--",
+		"lib", "include", "include_cgo.go", "all")
+	command.Dir = directory
+	output, err := command.Output()
+	if err != nil {
+		return fmt.Errorf("cannot compare staged native/binding tree with %s: %v", previousRef, err)
+	}
+	if changed := strings.Join(strings.Fields(string(output)), " "); changed != "" {
+		return fmt.Errorf("go-only publish staged changes under protected library/binding paths: %s", changed)
+	}
+	return nil
+}
+
+func gitBlobAtRef(directory, ref, relativePath string) ([]byte, error) {
+	command := exec.Command("git", "cat-file", "blob", ref+":"+relativePath)
+	command.Dir = directory
+	output, err := command.Output()
+	if err != nil {
+		return nil, fmt.Errorf("read previous published %s:%s: %w", ref, relativePath, err)
+	}
+	return output, nil
 }
 
 func fixLibSubmoduleVersions(libDirectory string, targets []string, version string) {

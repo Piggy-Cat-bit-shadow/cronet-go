@@ -170,8 +170,14 @@ func setupPreviousRefRestoreFixture(t *testing.T) string {
 	writeTestFile(t, filepath.Join(directory, "all", "go.mod"), "module example/all\n")
 	writeTestFile(t, filepath.Join(directory, "include", "dummy.go"), "package include\n")
 	writeTestFile(t, filepath.Join(directory, "include_cgo.go"), "package cronet\n")
+	for _, nativeInput := range controlledNativeInputPaths {
+		writeTestFile(t, filepath.Join(directory, filepath.FromSlash(nativeInput)), "native input fixture: "+nativeInput+"\n")
+	}
 	for _, target := range allTargets {
 		writeTestFile(t, filepath.Join(directory, "lib", target, "libcronet.a"), "go-old-generation-for-"+target)
+		if target == "windows_amd64" {
+			writeTestFile(t, filepath.Join(directory, "lib", target, "libcronet.dll"), "go-old-generation-for-"+target)
+		}
 		writeTestFile(t, filepath.Join(directory, "lib", target, "go.mod"), "module example/lib/"+target+"\n")
 	}
 	if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
@@ -187,6 +193,9 @@ func setupPreviousRefRestoreFixture(t *testing.T) string {
 	// targets, exactly the condition that broke comparison against HEAD.
 	for _, target := range allTargets {
 		writeTestFile(t, filepath.Join(directory, "lib", target, "libcronet.a"), "candidate-main-mixture-for-"+target)
+		if target == "windows_amd64" {
+			writeTestFile(t, filepath.Join(directory, "lib", target, "libcronet.dll"), "candidate-main-mixture-for-"+target)
+		}
 		writeTestFile(t, filepath.Join(directory, "lib", target, "go.mod"), "module example/lib/"+target+"\n")
 	}
 	if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {

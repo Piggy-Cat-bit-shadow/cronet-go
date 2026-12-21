@@ -21,6 +21,10 @@ on:
         type: string
         required: false
         default: ''
+      go_only:
+        description: 'Optional Go-only root module update: requires profile=jiejiebox, publish=true and reuse_run_id; proves native inputs and all controlled native payloads byte-identical to the previous go tip, keeps existing lib versions, and publishes a new root Go version without native changes'
+        type: boolean
+        default: false
       macos_runner:
         description: 'macOS runner for the ARM64 Darwin/iOS jobs. Prefer macos-15 (Apple Silicon); macos-15-intel is only a capacity fallback and never installs Homebrew build tools.'
         type: choice
@@ -83,6 +87,12 @@ jobs:
                 exit 1
               fi
             done
+          fi
+          if [ "${{ inputs.go_only }}" = "true" ]; then
+            if [ "$profile" != "jiejiebox" ] || [ "${{ inputs.publish }}" != "true" ] || [ -z "${{ inputs.reuse_run_id }}" ]; then
+              echo "go_only is only supported with profile=jiejiebox, publish=true and reuse_run_id (no native rebuild)" >&2
+              exit 1
+            fi
           fi
           echo "reuse=$reuse" >> "$GITHUB_OUTPUT"
           if [ "$profile" = full ]; then
@@ -1130,6 +1140,9 @@ jobs:
           extra+=(--targets "android_arm64,android_amd64,windows_amd64,darwin_arm64,ios_arm64")
           extra+=(--previous-ref "origin/${TARGET_BRANCH}")
           extra+=(--artifact-manifest cronet-artifacts-manifest.json)
+          if [ "${{ inputs.go_only || 'false' }}" = "true" ]; then
+            extra+=(--go-only)
+          fi
           go run ./cmd/build-naive publish --branch "${TARGET_BRANCH}" "${extra[@]}"
 
       - name: Record the published revision

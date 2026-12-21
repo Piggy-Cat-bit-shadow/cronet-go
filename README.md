@@ -72,6 +72,19 @@ JiejieBox 的 `RELEASE-WINDOWS.md` §1 受控流程（`cronet_native.policy = co
 `release/cronet-provenance-{linux,windows,android}.txt`（其余平台）、`release/cronet-source-revisions.txt`
 （gitlink 来源，仅描述、不进 gate）。
 
+### 仅 Go 源码更新（不重建 native）
+
+如果新 `main` 只改 Go 源码、没有改 native 输入或 native 字节，可以复用上一代已经验收的五个
+受控 artifact，只发布新的 root Go 版本。手动 dispatch `Build` 时显式选择
+`profile=jiejiebox`、`publish=true`、非空 `reuse_run_id`，并额外设置 `go_only=true`
+（`cmd/build-naive publish --go-only`）。普通发布路径仍要求五个 native payload 都真实变化，
+拒绝只改 metadata/版本常量的制品；`go_only` 是单独的、需证明的窄路径：
+
+- 新 `main` 的 native 输入（`naiveproxy` gitlink、`cmd/build-naive/cmd_build.go`、`cmd/build-naive/cmd.go`）必须与上一 published `go` 树完全相同；
+- 五个受控 artifact 的 native payload 必须与上一 `go` 树的对应字节完全相同；发布前按 manifest 的 SHA-256/大小逐个核对，manifest 仍由当前 `main` 的已下载 artifact 验证；
+- `go` 树的 `lib`、`include`、`include_cgo.go`、`all` 全部沿用上一发布树；不覆盖重新打包产生的 metadata，不修改任何 lib 模块的 `go.mod` 或其已有版本；
+- 只生成新的 root module（及引用新 root、沿用旧 lib 版本的 `all` 模块）版本。任何 native 输入或 payload 变化、任何 lib/include 变更都会拒绝该模式，应走普通发布/重建。
+
 ## 验证入口（在 JiejieBox 仓）
 
 ```bash
@@ -189,4 +202,3 @@ git -C cronet-go-lib sparse-checkout set --no-cone /lib/windows_amd64/libcronet.
 git -C cronet-go-lib fetch --depth=1 --filter=blob:none origin "$CRONET_GO_VERSION"
 git -C cronet-go-lib checkout FETCH_HEAD
 ```
-
