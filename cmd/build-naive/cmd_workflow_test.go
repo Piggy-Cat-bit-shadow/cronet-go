@@ -87,7 +87,8 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 		"if: inputs.publish",
 		"if: inputs.publish || inputs.validate_only",
 		"NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id || github.run_id }}",
-		"extra+=(--validate-only --candidate-dir \"${RUNNER_TEMP}/e07-candidate\")",
+		"extra+=(--go-only --validate-only --candidate-dir \"${RUNNER_TEMP}/e07-candidate\")",
+		"extra+=(--candidate-identity-output \"${RUNNER_TEMP}/e07-candidate-identity.json\")",
 		"Upload the validated artifact manifest for cross-platform checks",
 		"Check candidate Go link/ABI for Android",
 		"Check candidate Go link/ABI for Windows purego",
@@ -99,19 +100,43 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 	if strings.Contains(publish, "github.event_name == 'push'") {
 		t.Error("push must never reach a publish/validate job")
 	}
-	apple := workflowJobText(t, workflow, "validate-only-apple")
+	if strings.Count(publish, "if: inputs.publish && !inputs.go_only") != 3 {
+		t.Errorf("go-only preflight still has unguarded write step; expected three publish-only conditions")
+	}
+	apple := workflowJobText(t, workflow, "validate-go-only-apple")
 	for _, required := range []string{
 		"needs: [plan, publish]",
-		"inputs.validate_only",
+		"inputs.go_only",
 		"needs.publish.result == 'success'",
 		"--go-only --validate-only --candidate-dir \"${RUNNER_TEMP}/e07-candidate\"",
 		"NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id }}",
 		"check-native-link.sh darwin_arm64 darwin arm64 test",
 		"check-native-link.sh ios_arm64 ios arm64 ios-c-archive",
+		"--candidate-identity-output",
+		"NATIVE_LINK_REPORT_DIR",
+		"Upload go-only Apple link reports",
 	} {
 		if !strings.Contains(apple, required) {
 			t.Errorf("Apple validate-only job is missing %q", required)
 		}
+	}
+	writer := workflowJobText(t, workflow, "publish-go-only")
+	for _, required := range []string{
+		"needs: [plan, publish, validate-go-only-apple]",
+		"always() && !cancelled()",
+		"inputs.publish && inputs.go_only && inputs.profile == 'jiejiebox'",
+		"needs.publish.result == 'success'",
+		"needs['validate-go-only-apple'].result == 'success'",
+		"pattern: e07-link-reports-*",
+		"merge-multiple: true",
+		"--go-only --link-report-dir \"${GITHUB_WORKSPACE}/link-reports\"",
+	} {
+		if !strings.Contains(writer, required) {
+			t.Errorf("go-only final writer is missing mandatory gate %q", required)
+		}
+	}
+	if strings.Count(publish, "if: inputs.go_only") < 5 {
+		t.Error("go-only preflight link/upload steps are not wired for both validation and real publish")
 	}
 	for _, flag := range []string{"validate-only", "candidate-dir"} {
 		definition := commandPublish.Flags().Lookup(flag)
@@ -129,11 +154,15 @@ func TestNativeLinkScriptRequiresCandidateAndNeverRunsNativeTools(t *testing.T) 
 	text := string(raw)
 	for _, required := range []string{
 		"NATIVE_CANDIDATE_DIR",
+		"NATIVE_LINK_REPORT_DIR",
+		"NATIVE_CANDIDATE_IDENTITY_FILE",
 		"replace github.com/sagernet/cronet-go => ${candidate}",
 		"replace github.com/sagernet/cronet-go/lib/${target} => ${candidate}/lib/${target}",
 		"go test -mod=mod -tags with_purego -c",
 		"go test -mod=mod -c",
 		"go build -mod=mod -buildmode=c-archive",
+		"\"status\": \"linked\"",
+		"link-${target}.json",
 	} {
 		if !strings.Contains(text, required) {
 			t.Errorf("link helper missing fail-closed link mode %q", required)

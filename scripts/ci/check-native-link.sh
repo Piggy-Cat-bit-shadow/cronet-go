@@ -10,9 +10,15 @@ goarch="${3:?GOARCH}"
 mode="${4:?test or ios-c-archive}"
 cc="${5:-}"
 candidate="${NATIVE_CANDIDATE_DIR:?NATIVE_CANDIDATE_DIR must name the validate-only candidate}"
+report_dir="${NATIVE_LINK_REPORT_DIR:?NATIVE_LINK_REPORT_DIR must name the per-target receipt directory}"
+identity_file="${NATIVE_CANDIDATE_IDENTITY_FILE:?NATIVE_CANDIDATE_IDENTITY_FILE must name the candidate identity}"
 
 test -d "${candidate}/lib/${target}" || {
   echo "FAIL: candidate has no lib/${target}" >&2
+  exit 1
+}
+test -f "${identity_file}" || {
+  echo "FAIL: candidate identity receipt ${identity_file} is missing" >&2
   exit 1
 }
 work="$(mktemp -d)"
@@ -77,4 +83,24 @@ case "${mode}" in
     exit 2
     ;;
 esac
+candidate_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["candidate_sha256"])' "${identity_file}")"
+case "${candidate_sha}" in
+  *[!0-9a-f]*|'') echo "FAIL: invalid candidate identity ${candidate_sha}" >&2; exit 1 ;;
+esac
+[ "${#candidate_sha}" -eq 64 ] || {
+  echo "FAIL: candidate identity is not sha256: ${candidate_sha}" >&2
+  exit 1
+}
+mkdir -p "${report_dir}"
+cat > "${report_dir}/link-${target}.json" <<EOF
+{
+  "schema_version": 1,
+  "target": "${target}",
+  "goos": "${goos}",
+  "goarch": "${goarch}",
+  "mode": "${mode}",
+  "candidate_sha256": "${candidate_sha}",
+  "status": "linked"
+}
+EOF
 echo "PASS: compiled/linked ${target} (${goos}/${goarch}, ${mode}) against candidate source and retained archive"

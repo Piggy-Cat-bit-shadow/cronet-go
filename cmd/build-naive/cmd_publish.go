@@ -18,13 +18,15 @@ import (
 )
 
 var (
-	publishBranch           string
-	publishTargets          string
-	publishPreviousRef      string
-	publishArtifactManifest string
-	publishGoOnly           bool
-	publishValidateOnly     bool
-	publishCandidateDir     string
+	publishBranch                  string
+	publishTargets                 string
+	publishPreviousRef             string
+	publishArtifactManifest        string
+	publishGoOnly                  bool
+	publishValidateOnly            bool
+	publishCandidateDir            string
+	publishCandidateIdentityOutput string
+	publishLinkReportDir           string
 )
 
 // controlledPublishTargets is the only publish set this repository may relabel.
@@ -96,6 +98,8 @@ func init() {
 	commandPublish.Flags().BoolVar(&publishGoOnly, "go-only", false, "Publish only a root Go source update: require unchanged native inputs and byte-identical controlled native payloads versus the previous published tree, and keep all existing lib versions")
 	commandPublish.Flags().BoolVar(&publishValidateOnly, "validate-only", false, "Validate the go-only candidate and materialize it locally; never stage, commit, tag, or push")
 	commandPublish.Flags().StringVar(&publishCandidateDir, "candidate-dir", "", "Optional new directory for a validate-only candidate worktree (kept for Go link checks)")
+	commandPublish.Flags().StringVar(&publishCandidateIdentityOutput, "candidate-identity-output", "", "Optional validate-only JSON receipt binding candidate source/recipe/payloads for link reports")
+	commandPublish.Flags().StringVar(&publishLinkReportDir, "link-report-dir", "", "Directory of five successful link reports required before a real go-only publish writes any ref")
 	mainCommand.AddCommand(commandPublish)
 }
 
@@ -170,8 +174,18 @@ func publish() {
 		if cleanup != nil {
 			defer cleanup()
 		}
+		if strings.TrimSpace(publishCandidateIdentityOutput) != "" {
+			if err := writeNativeCandidateIdentity(publishCandidateIdentityOutput, projectRoot, mainCommit, previousRef); err != nil {
+				log.Fatalf("refusing validate-only: cannot write candidate identity receipt: %v", err)
+			}
+		}
 		log.Printf("VALIDATE-ONLY: candidate ready at %s; no ref was changed", candidate)
 		return
+	}
+	if publishGoOnly {
+		if err := validateGoOnlyLinkReports(publishLinkReportDir, projectRoot, mainCommit, previousRef); err != nil {
+			log.Fatalf("refusing go-only publish: %v", err)
+		}
 	}
 
 	temporaryDirectory, err := os.MkdirTemp("", "cronet-go-publish-")

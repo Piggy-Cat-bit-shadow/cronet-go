@@ -1167,7 +1167,7 @@ jobs:
           ls -laR lib/ include/ include_cgo.go
 
       - name: Configure git
-        if: inputs.publish
+        if: inputs.publish && !inputs.go_only
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -1182,7 +1182,7 @@ jobs:
           fi
 
       - name: Archive the previous published tip
-        if: inputs.publish
+        if: inputs.publish && !inputs.go_only
         # The untouched lib modules stay in all/go.mod at their previous pseudo-versions. Those
         # versions name commits in the previous go-branch history, so that history must remain
         # reachable after the force push below.
@@ -1215,15 +1215,15 @@ jobs:
           extra+=(--previous-ref "origin/${TARGET_BRANCH}")
           extra+=(--artifact-manifest cronet-artifacts-manifest.json)
           if [ "${{ inputs.go_only || 'false' }}" = "true" ]; then
-            extra+=(--go-only)
-          fi
-          if [ "${{ inputs.validate_only || 'false' }}" = "true" ]; then
-            extra+=(--validate-only --candidate-dir "${RUNNER_TEMP}/e07-candidate")
+            # go_only is ALWAYS preflight here. Only publish-go-only may write,
+            # after both platform link jobs have produced successful receipts.
+            extra+=(--go-only --validate-only --candidate-dir "${RUNNER_TEMP}/e07-candidate")
+            extra+=(--candidate-identity-output "${RUNNER_TEMP}/e07-candidate-identity.json")
           fi
           go run ./cmd/build-naive publish --branch "${TARGET_BRANCH}" "${extra[@]}"
 
       - name: Upload the validated artifact manifest for cross-platform checks
-        if: inputs.validate_only
+        if: inputs.go_only
         uses: actions/upload-artifact@v4
         with:
           name: e07-native-artifacts-manifest
@@ -1231,17 +1231,19 @@ jobs:
           retention-days: 1
 
       - name: Setup Android NDK for validate-only link checks
-        if: inputs.validate_only
+        if: inputs.go_only
         uses: nttld/setup-ndk@v1
         id: e07-ndk
         with:
           ndk-version: r28
 
       - name: Check candidate Go link/ABI for Android
-        if: inputs.validate_only
+        if: inputs.go_only
         env:
           NATIVE_CANDIDATE_DIR: ${{ runner.temp }}/e07-candidate
           NDK_TOOLCHAIN: ${{ steps.e07-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin
+          NATIVE_CANDIDATE_IDENTITY_FILE: ${{ runner.temp }}/e07-candidate-identity.json
+          NATIVE_LINK_REPORT_DIR: ${{ runner.temp }}/e07-link-reports
         run: |
           set -euo pipefail
           bash scripts/ci/check-native-link.sh android_arm64 android arm64 test \
@@ -1250,14 +1252,24 @@ jobs:
             "$NDK_TOOLCHAIN/x86_64-linux-android23-clang"
 
       - name: Check candidate Go link/ABI for Windows purego
-        if: inputs.validate_only
+        if: inputs.go_only
         env:
           NATIVE_CANDIDATE_DIR: ${{ runner.temp }}/e07-candidate
+          NATIVE_CANDIDATE_IDENTITY_FILE: ${{ runner.temp }}/e07-candidate-identity.json
+          NATIVE_LINK_REPORT_DIR: ${{ runner.temp }}/e07-link-reports
         run: bash scripts/ci/check-native-link.sh windows_amd64 windows amd64 test
+
+      - name: Upload go-only Ubuntu link reports
+        if: inputs.go_only
+        uses: actions/upload-artifact@v4
+        with:
+          name: e07-link-reports-ubuntu
+          path: ${{ runner.temp }}/e07-link-reports/
+          retention-days: 1
 
       - name: Record the published revision
         id: published
-        if: inputs.publish
+        if: inputs.publish && !inputs.go_only
         run: |
           set -euo pipefail
           commit=$(git ls-remote origin "refs/heads/${TARGET_BRANCH}" | cut -f1)
@@ -1269,14 +1281,15 @@ jobs:
           echo "commit=${commit}" >> "$GITHUB_OUTPUT"
           echo "published ${TARGET_BRANCH} at ${commit}"
 
-  validate-only-apple:
+  validate-go-only-apple:
     # A macOS runner is required to link cgo against the real Apple SDKs. This
-    # consumes the already-validated manifest from the dry-run job; it never
-    # compiles Chromium or writes a ref. It is skipped for a normal publication.
+    # consumes the already-validated manifest from the preflight job; it never
+    # compiles Chromium or writes a ref. Its reports are mandatory for both
+    # validate_only and a real go_only publication.
     needs: [plan, publish]
     if: |
       always() && !cancelled()
-      && inputs.validate_only
+      && inputs.go_only
       && needs.publish.result == 'success'
     runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 30
@@ -1343,14 +1356,113 @@ jobs:
             --targets "android_arm64,android_amd64,windows_amd64,darwin_arm64,ios_arm64" \
             --previous-ref "origin/${TARGET_BRANCH}" \
             --artifact-manifest cronet-artifacts-manifest.json \
-            --go-only --validate-only --candidate-dir "${RUNNER_TEMP}/e07-candidate"
+            --go-only --validate-only --candidate-dir "${RUNNER_TEMP}/e07-candidate" \
+            --candidate-identity-output "${RUNNER_TEMP}/e07-candidate-identity.json"
       - name: Check candidate Go link/ABI for Darwin arm64 and iOS arm64
         env:
           NATIVE_CANDIDATE_DIR: ${{ runner.temp }}/e07-candidate
+          NATIVE_CANDIDATE_IDENTITY_FILE: ${{ runner.temp }}/e07-candidate-identity.json
+          NATIVE_LINK_REPORT_DIR: ${{ runner.temp }}/e07-link-reports
         run: |
           set -euo pipefail
           bash scripts/ci/check-native-link.sh darwin_arm64 darwin arm64 test
           bash scripts/ci/check-native-link.sh ios_arm64 ios arm64 ios-c-archive
+      - name: Upload go-only Apple link reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: e07-link-reports-apple
+          path: ${{ runner.temp }}/e07-link-reports/
+          retention-days: 1
+
+  publish-go-only:
+    # This is the only job that may write the go branch for a go-only update.
+    # It is strictly downstream of all five real link reports from the same
+    # candidate; a missing/failed target or missing receipt leaves it skipped.
+    needs: [plan, publish, validate-go-only-apple]
+    if: |
+      always() && !cancelled()
+      && inputs.publish && inputs.go_only && inputs.profile == 'jiejiebox'
+      && needs.publish.result == 'success'
+      && needs['validate-go-only-apple'].result == 'success'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      TARGET_BRANCH: ${{ github.ref_name == 'main' && 'go' || 'go_dev' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ^1.25
+      - name: Download the validated artifact manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: e07-native-artifacts-manifest
+      - name: Download all five successful link reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: e07-link-reports-*
+          path: link-reports
+          merge-multiple: true
+      - name: Download reusable Android arm64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cronet-android-arm64
+          path: artifacts/cronet-android-arm64
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+      - name: Download reusable Android amd64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cronet-android-amd64
+          path: artifacts/cronet-android-amd64
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+      - name: Download reusable Windows amd64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cronet-windows-amd64
+          path: artifacts/cronet-windows-amd64
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+      - name: Download reusable Darwin arm64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cronet-darwin-arm64
+          path: artifacts/cronet-darwin-arm64
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+      - name: Download reusable iOS arm64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cronet-ios-arm64
+          path: artifacts/cronet-ios-arm64
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+      - name: Merge validated artifacts into the publishing checkout
+        run: |
+          set -euo pipefail
+          for dir in artifacts/cronet-*/; do cp -r "$dir"/* .; done
+      - name: Fetch the previous published tree without writing it
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+      - name: Publish go-only only after all link/ABI receipts succeed
+        env:
+          NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id }}
+        run: |
+          set -euo pipefail
+          go run ./cmd/build-naive publish --branch "${TARGET_BRANCH}" \
+            --targets "android_arm64,android_amd64,windows_amd64,darwin_arm64,ios_arm64" \
+            --previous-ref "origin/${TARGET_BRANCH}" \
+            --artifact-manifest cronet-artifacts-manifest.json \
+            --go-only --link-report-dir "${GITHUB_WORKSPACE}/link-reports"
+      - name: Record the published revision
+        id: published
+        run: |
+          set -euo pipefail
+          commit=$(git ls-remote origin "refs/heads/${TARGET_BRANCH}" | cut -f1)
+          test -n "${commit}"
+          echo "published ${TARGET_BRANCH} at ${commit}"
 
   consume:
     # Building a library is not the same as shipping it. This job consumes the branch the publish step

@@ -241,7 +241,7 @@ func TestPublicGoOnlyModeIsOptInAndWorkflowWired(t *testing.T) {
 	publishJob := text[publishStart : publishStart+consumeStart]
 	for _, required := range []string{
 		`if [ "${{ inputs.go_only || 'false' }}" = "true" ]; then`,
-		"extra+=(--go-only)",
+		"extra+=(--go-only --validate-only --candidate-dir",
 		"--artifact-manifest cronet-artifacts-manifest.json",
 	} {
 		if !strings.Contains(publishJob, required) {

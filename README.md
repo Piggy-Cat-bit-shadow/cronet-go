@@ -85,12 +85,14 @@ JiejieBox 的 `RELEASE-WINDOWS.md` §1 受控流程（`cronet_native.policy = co
 - 五个受控 artifact 的 native payload 必须与上一 `go` 树的对应字节完全相同；发布前按 manifest 的 SHA-256/大小逐个核对，manifest 仍由当前 `main` 的已下载 artifact 验证；
 - `go` 树的 `lib`、`include`、`include_cgo.go`、`all` 全部沿用上一发布树；不覆盖重新打包产生的 metadata，不修改任何 lib 模块的 `go.mod` 或其已有版本；
 - 只生成新的 root module（及引用新 root、沿用旧 lib 版本的 `all` 模块）版本。任何 native 输入或 payload 变化、任何 lib/include 变更都会拒绝该模式，应走普通发布/重建。
+- `publish=true,go_only=true` 也先运行同一候选的五个真实 Go link/ABI 检查（Android arm64/amd64、Windows purego、Darwin arm64、iOS arm64），每个目标成功后才生成 `candidate_sha256` 回执；只有独立的最终 writer job 校对五份回执与同一候选完全一致后才允许更新 `go`。缺少任一目标/任一失败/旧候选回执均在写入任何 ref 前拒绝。
 
 非发布验证用显式 `validate_only=true`：必须同时有 `go_only=true`、`publish=false`、`profile=jiejiebox` 和
-非空 `reuse_run_id`。它只验证/物化本地候选并运行 Go link smoke，不提交、打 tag 或 push；不要用它替代真实发布授权。
+非空 `reuse_run_id`。它走同一 preflight、候选回执和五个 Go link 检查，但不运行最终 writer，不提交、打 tag 或 push；不要用它替代真实发布授权。
 自动 push/PR 只有在权威 native source 或 producer recipe digest 变化时才运行native jobs（dispatch 仍按显式要求），
 `cancel-in-progress: false`，手工 publish 仍只能由 jiejiebox dispatch 触发。新身份机制只接受带有上述 provenance record 的
-新产物；历史上没有该记录的 artifact 失败关闭，不应伪造成已验证。
+新产物；历史上没有该记录的 artifact 失败关闭，不应伪造成已验证。第一次启用新 producer 需要一次新的原生 generation；
+之后同身份的 go-only 才能复用其记录。本次改动不改 JiejieBox 当前 86ab pin。
 
 ## 验证入口（在 JiejieBox 仓）
 
