@@ -12,8 +12,11 @@ import (
 func commitGoOnlyTestChange(t *testing.T, directory, relative, addition string) string {
 	t.Helper()
 	path := filepath.Join(directory, filepath.FromSlash(relative))
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		path = filepath.Join(path, "native-identity-change.txt")
+	}
 	contents, err := os.ReadFile(path)
-	if err != nil {
+	if err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
 	writeTestFile(t, path, string(contents)+addition)
@@ -59,6 +62,15 @@ func setupGoOnlyPublishEvidenceFixture(t *testing.T) (directory, mainCommit, man
 				nativePath: {SHA256: hex.EncodeToString(digest[:]), Bytes: int64(len(payload))},
 			},
 		})
+		identityPath := nativeIdentityRecordPath(target)
+		identityPayload, err := os.ReadFile(filepath.Join(directory, filepath.FromSlash(identityPath)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		identityDigest := sha256.Sum256(identityPayload)
+		manifest.Artifacts[len(manifest.Artifacts)-1].Files[identityPath] = artifactManifestFile{
+			SHA256: hex.EncodeToString(identityDigest[:]), Bytes: int64(len(identityPayload)),
+		}
 	}
 	manifestPath = filepath.Join(t.TempDir(), "cronet-artifacts-manifest.json")
 	writeArtifactManifest(t, manifestPath, manifest)
@@ -212,8 +224,10 @@ func TestPublicGoOnlyModeIsOptInAndWorkflowWired(t *testing.T) {
 	plan := text[planStart:planEnd]
 	for _, required := range []string{
 		`if [ "${{ inputs.go_only }}" = "true" ]; then`,
-		`[ "$profile" != "jiejiebox" ] || [ "${{ inputs.publish }}" != "true" ] || [ -z "${{ inputs.reuse_run_id }}" ]`,
-		"go_only is only supported with profile=jiejiebox, publish=true and reuse_run_id (no native rebuild)",
+		`[ "$profile" != "jiejiebox" ] || [ -z "${{ inputs.reuse_run_id }}" ]`,
+		"go_only requires profile=jiejiebox, reuse_run_id, and publish=true or validate_only=true (no native rebuild)",
+		`if [ "${{ inputs.validate_only }}" = "true" ]; then`,
+		"validate_only requires go_only=true, publish=false, profile=jiejiebox and reuse_run_id (it must never write)",
 	} {
 		if !strings.Contains(plan, required) {
 			t.Errorf("plan job missing go-only fail-closed requirement %q", required)

@@ -228,9 +228,14 @@ func runGetClang(t Target) {
 }
 
 func buildTarget(t Target) {
-	runGetClang(t)
-
 	outputDirectory := getOutputDirectory(t)
+	runGetClang(t)
+	// Persist what get-clang actually supplied inside the cached output tree.
+	// A later actions/cache hit restores this observation with the compiled
+	// output, so artifact identity cannot be re-labelled with a newer compiler.
+	if err := writeNativeToolchainIdentity(srcRoot, outputDirectory); err != nil {
+		log.Fatalf("failed to record observed native toolchain for %s: %v", formatTargetLog(t), err)
+	}
 
 	args := []string{
 		"is_official_build=true",

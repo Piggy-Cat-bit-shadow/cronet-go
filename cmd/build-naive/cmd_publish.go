@@ -23,6 +23,8 @@ var (
 	publishPreviousRef      string
 	publishArtifactManifest string
 	publishGoOnly           bool
+	publishValidateOnly     bool
+	publishCandidateDir     string
 )
 
 // controlledPublishTargets is the only publish set this repository may relabel.
@@ -65,6 +67,7 @@ func requiredControlledArtifactFiles(target string) []string {
 		"include/dummy.go",
 		"include_cgo.go",
 		"lib/" + target + "/go.mod",
+		nativeIdentityRecordPath(target),
 		controlledNativeFiles[target],
 	}
 	if target == "windows_amd64" {
@@ -91,11 +94,16 @@ func init() {
 	commandPublish.Flags().StringVar(&publishPreviousRef, "previous-ref", "", "Git ref of the previous published tree used for carried-over libs (default origin/<branch>)")
 	commandPublish.Flags().StringVar(&publishArtifactManifest, "artifact-manifest", "", "Verified artifact manifest emitted from the downloaded build artifacts (required)")
 	commandPublish.Flags().BoolVar(&publishGoOnly, "go-only", false, "Publish only a root Go source update: require unchanged native inputs and byte-identical controlled native payloads versus the previous published tree, and keep all existing lib versions")
+	commandPublish.Flags().BoolVar(&publishValidateOnly, "validate-only", false, "Validate the go-only candidate and materialize it locally; never stage, commit, tag, or push")
+	commandPublish.Flags().StringVar(&publishCandidateDir, "candidate-dir", "", "Optional new directory for a validate-only candidate worktree (kept for Go link checks)")
 	mainCommand.AddCommand(commandPublish)
 }
 
 func publish() {
 	log.Printf("Publishing to %s branch...", publishBranch)
+	if publishValidateOnly && !publishGoOnly {
+		log.Fatal("validate-only is only supported with go-only")
+	}
 
 	mainCommit := strings.TrimSpace(runCommandOutput(projectRoot, "git", "rev-parse", "HEAD"))
 	// The module paths stay those of the upstream project: consumers pin github.com/sagernet/cronet-go
@@ -121,6 +129,9 @@ func publish() {
 	}
 	if err := validateControlledArtifactManifest(manifestPath, projectRoot, mainCommit); err != nil {
 		log.Fatalf("refusing publish: invalid artifact manifest: %v", err)
+	}
+	if err := validateNativeIdentityEvidence(projectRoot, os.Getenv("NATIVE_IDENTITY_RUN_ID")); err != nil {
+		log.Fatalf("refusing publish: invalid native identity evidence: %v", err)
 	}
 	// Empty --targets is rejected above. Every successful path is a controlled
 	// partial publish with an explicit five-target list.
@@ -150,6 +161,17 @@ func publish() {
 		if err := validateGoOnlyPublishEvidence(projectRoot, mainCommit, previousRef, manifestPath); err != nil {
 			log.Fatalf("refusing go-only publish: %v", err)
 		}
+	}
+	if publishValidateOnly {
+		candidate, cleanup, err := materializeValidatedGoOnlyCandidate(projectRoot, previousRef, requestedTargets, publishCandidateDir)
+		if err != nil {
+			log.Fatalf("refusing validate-only: %v", err)
+		}
+		if cleanup != nil {
+			defer cleanup()
+		}
+		log.Printf("VALIDATE-ONLY: candidate ready at %s; no ref was changed", candidate)
+		return
 	}
 
 	temporaryDirectory, err := os.MkdirTemp("", "cronet-go-publish-")
@@ -1059,15 +1081,10 @@ func validateNativeRefreshEvidence(directory, previousRef string) error {
 	return nil
 }
 
-// controlledNativeInputPaths are the source/build inputs that determine the
-// native archive bytes. The reusable-artifact workflow compares exactly these
-// paths; a go-only publish additionally requires that they match the previous
-// published go tree, not merely the seed workflow run.
-var controlledNativeInputPaths = []string{
-	"naiveproxy",
-	"cmd/build-naive/cmd_build.go",
-	"cmd/build-naive/cmd.go",
-}
+// controlledNativeInputPaths is kept as the descriptive name used by the
+// publish tests. cmd_identity.go owns the list so plan/cache/publish callers
+// cannot drift apart.
+var controlledNativeInputPaths = nativeSourcePaths
 
 // validateGoOnlyPublishEvidence is the narrow, explicit proof for a root Go
 // source update without rebuilding any native library. It is intentionally not
@@ -1126,7 +1143,7 @@ func validateGoOnlyPublishEvidence(directory, mainCommit, previousRef, manifestP
 				target, nativePath, previousRef, recorded.Bytes, recorded.SHA256)
 		}
 	}
-	return nil
+	return validateGoOnlyNativeIdentityEvidence(directory, previousRef)
 }
 
 // validateGoOnlyStagedTree keeps the first go-only commit limited to the root
@@ -1154,6 +1171,82 @@ func gitBlobAtRef(directory, ref, relativePath string) ([]byte, error) {
 		return nil, fmt.Errorf("read previous published %s:%s: %w", ref, relativePath, err)
 	}
 	return output, nil
+}
+
+// materializeValidatedGoOnlyCandidate creates the exact local source/library
+// shape a go-only publication would stage, without creating a staging branch,
+// tag, commit, or remote write. It is used by --validate-only and by tests that
+// snapshot refs around the operation.
+func materializeValidatedGoOnlyCandidate(directory, previousRef string, requestedTargets []string, candidateDirectory string) (string, func(), error) {
+	candidate := candidateDirectory
+	cleanup := func() {}
+	if strings.TrimSpace(candidate) == "" {
+		path, err := os.MkdirTemp("", "cronet-go-validate-only-")
+		if err != nil {
+			return "", nil, err
+		}
+		if err := os.Remove(path); err != nil {
+			return "", nil, err
+		}
+		candidate = path
+		cleanup = func() {
+			command := exec.Command("git", "worktree", "remove", "--force", candidate)
+			command.Dir = directory
+			_ = command.Run()
+			_ = os.RemoveAll(candidate)
+		}
+	} else {
+		absolute, err := filepath.Abs(candidate)
+		if err != nil {
+			return "", nil, err
+		}
+		candidate = absolute
+		if _, err := os.Stat(candidate); !os.IsNotExist(err) {
+			if err == nil {
+				return "", nil, fmt.Errorf("candidate directory %s already exists", candidate)
+			}
+			return "", nil, err
+		}
+	}
+	runGit := func(args ...string) error {
+		command := exec.Command("git", args...)
+		command.Dir = directory
+		output, err := command.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(output)))
+		}
+		return nil
+	}
+	if err := runGit("worktree", "add", "--detach", candidate, "HEAD"); err != nil {
+		return "", nil, err
+	}
+	failed := true
+	defer func() {
+		if failed {
+			cleanup()
+		}
+	}()
+	if err := runGit("-C", candidate, "restore", "--source="+previousRef, "--staged", "--worktree", "--", "lib", "all", "include", "include_cgo.go"); err != nil {
+		return "", nil, err
+	}
+	availableTargets, err := libTargetDirectories(candidate)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := validatePublishTargets(availableTargets, requestedTargets); err != nil {
+		return "", nil, err
+	}
+	if err := runGit("-C", candidate, "add", "-f", "-A"); err != nil {
+		return "", nil, err
+	}
+	if refreshed := changedLibraryTargetsFrom(candidate, previousRef); len(refreshed) != 0 {
+		return "", nil, fmt.Errorf("validate-only staged library changes %s", strings.Join(refreshed, ", "))
+	}
+	if err := validateGoOnlyStagedTree(candidate, previousRef); err != nil {
+		return "", nil, err
+	}
+	failed = false
+	return candidate, cleanup, nil
 }
 
 func fixLibSubmoduleVersions(libDirectory string, targets []string, version string) {

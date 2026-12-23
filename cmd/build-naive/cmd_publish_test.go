@@ -170,9 +170,19 @@ func setupPreviousRefRestoreFixture(t *testing.T) string {
 	writeTestFile(t, filepath.Join(directory, "all", "go.mod"), "module example/all\n")
 	writeTestFile(t, filepath.Join(directory, "include", "dummy.go"), "package include\n")
 	writeTestFile(t, filepath.Join(directory, "include_cgo.go"), "package cronet\n")
+	writeTestFile(t, filepath.Join(directory, "naive_conn.go"), "package cronet\n")
 	for _, nativeInput := range controlledNativeInputPaths {
+		if nativeInput == "naiveproxy" {
+			writeTestFile(t, filepath.Join(directory, "naiveproxy", "native-input-fixture.txt"), "native input fixture: "+nativeInput+"\n")
+			continue
+		}
 		writeTestFile(t, filepath.Join(directory, filepath.FromSlash(nativeInput)), "native input fixture: "+nativeInput+"\n")
 	}
+	workflow, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "naive-build.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(directory, filepath.FromSlash(nativeIdentityWorkflow)), string(workflow))
 	for _, target := range allTargets {
 		writeTestFile(t, filepath.Join(directory, "lib", target, "libcronet.a"), "go-old-generation-for-"+target)
 		if target == "windows_amd64" {
@@ -184,6 +194,13 @@ func setupPreviousRefRestoreFixture(t *testing.T) string {
 		t.Fatal(err)
 	}
 	if err := runTestCommand(directory, "git", "commit", "-m", "old go generation"); err != nil {
+		t.Fatal(err)
+	}
+	writeNativeIdentityRecordsForFixture(t, directory, nil)
+	if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestCommand(directory, "git", "commit", "--amend", "--no-edit"); err != nil {
 		t.Fatal(err)
 	}
 	if err := runTestCommand(directory, "git", "branch", "go"); err != nil {
@@ -208,6 +225,35 @@ func setupPreviousRefRestoreFixture(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return directory
+}
+
+func writeNativeIdentityRecordsForFixture(t *testing.T, directory string, mutate func(target string, record *nativeIdentityRecord)) {
+	t.Helper()
+	identity, err := staticNativeIdentityAt(directory, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range controlledPublishTargets {
+		record := nativeIdentityRecord{
+			SchemaVersion:   nativeIdentitySchemaVersion,
+			Target:          target,
+			SourceSHA256:    identity.SourceSHA256,
+			RecipeSHA256:    identity.RecipeSHA256,
+			RuntimeSHA256:   strings.Repeat("11", 32),
+			ToolchainSHA256: strings.Repeat("22", 32),
+			ProducerRunID:   "fixture-run",
+			ProducerCommit:  strings.TrimSpace(runCommandOutput(directory, "git", "rev-parse", "HEAD")),
+			ProducerJob:     "fixture-build",
+		}
+		if mutate != nil {
+			mutate(target, &record)
+		}
+		raw, err := json.MarshalIndent(record, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(directory, filepath.FromSlash(nativeIdentityRecordPath(target))), string(append(raw, '\n')))
+	}
 }
 
 func TestChangedLibraryTargetsFromPreviousRefAfterMultiGenerationRestore(t *testing.T) {

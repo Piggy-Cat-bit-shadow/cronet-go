@@ -1,0 +1,147 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+func workflowJobText(t *testing.T, workflow, name string) string {
+	t.Helper()
+	marker := "\n  " + name + ":\n"
+	start := strings.Index(workflow, marker)
+	if start < 0 {
+		t.Fatalf("workflow has no %s job", name)
+	}
+	rest := workflow[start+len(marker):]
+	next := regexp.MustCompile(`(?m)^  [a-z][a-z0-9-]*:\n`).FindStringIndex(rest)
+	if next == nil {
+		return rest
+	}
+	return rest[:next[0]]
+}
+
+func TestNativeWorkflowGatesOnCompleteIdentityAndDoesNotCancel(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", nativeIdentityWorkflow))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflow := string(raw)
+	for _, required := range []string{
+		"cancel-in-progress: false",
+		"fetch-depth: 0",
+		"build_native: ${{ steps.native_identity.outputs.build_native }}",
+		"native_source_digest: ${{ steps.native_identity.outputs.native_source_digest }}",
+		"native_recipe_digest: ${{ steps.native_identity.outputs.native_recipe_digest }}",
+		"go run ./cmd/build-naive native-identity classify",
+	} {
+		if !strings.Contains(workflow, required) {
+			t.Errorf("workflow is missing identity gate wiring %q", required)
+		}
+	}
+	for _, condition := range []string{
+		"if: needs.plan.outputs.profile != 'jiejiebox' && needs.plan.outputs.build_native == 'true'",
+		"if: needs.plan.outputs.build_native == 'true' && (needs.plan.outputs.profile != 'jiejiebox' || needs.plan.outputs.reuse != 'true')",
+		"if: needs.plan.outputs.profile == 'full' && needs.plan.outputs.build_native == 'true'",
+	} {
+		if !strings.Contains(workflow, condition) {
+			t.Errorf("workflow is missing native job condition %q", condition)
+		}
+	}
+	for _, job := range []string{"linux", "darwin", "windows", "android", "linux-musl"} {
+		block := workflowJobText(t, workflow, job)
+		for _, required := range []string{
+			"id: native_runtime",
+			"go run ./cmd/build-naive native-identity runtime",
+			"Record producer-bound native input identity",
+			"native-identity record",
+		} {
+			if !strings.Contains(block, required) {
+				t.Errorf("%s producer is missing %q", job, required)
+			}
+		}
+	}
+	if strings.Contains(workflow, "hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go')") {
+		t.Error("cache key still uses the old hand-maintained two-file hash")
+	}
+	if got := strings.Count(workflow, "key: naive-build-${{ needs.plan.outputs.native_source_digest }}-${{ needs.plan.outputs.native_recipe_digest }}-${{ steps.native_runtime.outputs.runtime_digest }}"); got != 5 {
+		t.Errorf("native build cache keys using the authoritative identity = %d, want 5", got)
+	}
+}
+
+func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", nativeIdentityWorkflow))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflow := string(raw)
+	publish := workflowJobText(t, workflow, "publish")
+	for _, required := range []string{
+		"always() && !cancelled() && !contains(needs.*.result, 'failure')",
+		"&& github.event_name == 'workflow_dispatch'",
+		"&& (inputs.publish || inputs.validate_only)",
+		"&& inputs.profile == 'jiejiebox'",
+		"&& !contains(github.event.head_commit.message, '[skip publish]')",
+		"if: inputs.publish",
+		"if: inputs.publish || inputs.validate_only",
+		"NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id || github.run_id }}",
+		"extra+=(--validate-only --candidate-dir \"${RUNNER_TEMP}/e07-candidate\")",
+		"Upload the validated artifact manifest for cross-platform checks",
+		"Check candidate Go link/ABI for Android",
+		"Check candidate Go link/ABI for Windows purego",
+	} {
+		if !strings.Contains(publish, required) {
+			t.Errorf("publish job is missing boundary/wiring %q", required)
+		}
+	}
+	if strings.Contains(publish, "github.event_name == 'push'") {
+		t.Error("push must never reach a publish/validate job")
+	}
+	apple := workflowJobText(t, workflow, "validate-only-apple")
+	for _, required := range []string{
+		"needs: [plan, publish]",
+		"inputs.validate_only",
+		"needs.publish.result == 'success'",
+		"--go-only --validate-only --candidate-dir \"${RUNNER_TEMP}/e07-candidate\"",
+		"NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id }}",
+		"check-native-link.sh darwin_arm64 darwin arm64 test",
+		"check-native-link.sh ios_arm64 ios arm64 ios-c-archive",
+	} {
+		if !strings.Contains(apple, required) {
+			t.Errorf("Apple validate-only job is missing %q", required)
+		}
+	}
+	for _, flag := range []string{"validate-only", "candidate-dir"} {
+		definition := commandPublish.Flags().Lookup(flag)
+		if definition == nil || definition.DefValue != "" && definition.DefValue != "false" {
+			t.Errorf("publish --%s must exist and default off; got %#v", flag, definition)
+		}
+	}
+}
+
+func TestNativeLinkScriptRequiresCandidateAndNeverRunsNativeTools(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "scripts", "ci", "check-native-link.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, required := range []string{
+		"NATIVE_CANDIDATE_DIR",
+		"replace github.com/sagernet/cronet-go => ${candidate}",
+		"replace github.com/sagernet/cronet-go/lib/${target} => ${candidate}/lib/${target}",
+		"go test -mod=mod -tags with_purego -c",
+		"go test -mod=mod -c",
+		"go build -mod=mod -buildmode=c-archive",
+	} {
+		if !strings.Contains(text, required) {
+			t.Errorf("link helper missing fail-closed link mode %q", required)
+		}
+	}
+	for _, forbidden := range []string{"get-clang.sh", "ninja -C", "gn gen"} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("Go link helper must not invoke native build command %q", forbidden)
+		}
+	}
+}

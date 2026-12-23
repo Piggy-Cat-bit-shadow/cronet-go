@@ -17,12 +17,16 @@ on:
         type: boolean
         default: false
       reuse_run_id:
-        description: 'Optional: with profile=jiejiebox, reuse all five fresh artifacts (android-arm64, android-amd64, windows-amd64, darwin-arm64, ios-arm64) of this earlier run (its naiveproxy gitlink and cmd_build.go/cmd.go must match); no build job runs'
+        description: 'Optional: with profile=jiejiebox, reuse all five fresh artifacts (android-arm64, android-amd64, windows-amd64, darwin-arm64, ios-arm64) of this earlier run; its producer-bound source/recipe identity must match, and unknown identity fails closed'
         type: string
         required: false
         default: ''
       go_only:
-        description: 'Optional Go-only root module update: requires profile=jiejiebox, publish=true and reuse_run_id; proves native inputs and all controlled native payloads byte-identical to the previous go tip, keeps existing lib versions, and publishes a new root Go version without native changes'
+        description: 'Optional Go-only root module update: requires profile=jiejiebox, reuse_run_id, and either publish=true or validate_only=true; validates the complete native source/recipe/runtime identity and all controlled payloads, then publishes only with publish=true'
+        type: boolean
+        default: false
+      validate_only:
+        description: 'Non-publishing go-only proof: requires go_only=true, publish=false and reuse_run_id. Validates/materializes a local candidate and runs Go link checks, but never commits, tags, or pushes'
         type: boolean
         default: false
       macos_runner:
@@ -44,7 +48,10 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  # Native cache misses cost minutes to hours. A newer push/re-run must not
+  # discard an active producer; go-only publication remains an explicit
+  # dispatch and the manual publish gate below still decides whether to write.
+  cancel-in-progress: false
 
 jobs:
   plan:
@@ -59,11 +66,36 @@ jobs:
     outputs:
       profile: ${{ steps.plan.outputs.profile }}
       reuse: ${{ steps.plan.outputs.reuse }}
+      build_native: ${{ steps.native_identity.outputs.build_native }}
+      native_source_digest: ${{ steps.native_identity.outputs.native_source_digest }}
+      native_recipe_digest: ${{ steps.native_identity.outputs.native_recipe_digest }}
       linux: ${{ steps.plan.outputs.linux }}
       windows: ${{ steps.plan.outputs.windows }}
       android: ${{ steps.plan.outputs.android }}
       darwin: ${{ steps.plan.outputs.darwin }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          # Reads the push-before / pull-request-base tree, not just HEAD.
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ^1.25
+      - name: Classify the authoritative native input identity
+        id: native_identity
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base=""
+          case "$EVENT_NAME" in
+            pull_request) base="$PR_BASE" ;;
+            push) base="$PUSH_BEFORE" ;;
+          esac
+          go run ./cmd/build-naive native-identity classify \
+            --event "$EVENT_NAME" --base "$base" --head HEAD >> "$GITHUB_OUTPUT"
       - id: plan
         run: |
           set -euo pipefail
@@ -88,9 +120,15 @@ jobs:
               fi
             done
           fi
+          if [ "${{ inputs.validate_only }}" = "true" ]; then
+            if [ "${{ inputs.go_only }}" != "true" ] || [ "${{ inputs.publish }}" = "true" ] || [ "$profile" != "jiejiebox" ] || [ -z "${{ inputs.reuse_run_id }}" ]; then
+              echo "validate_only requires go_only=true, publish=false, profile=jiejiebox and reuse_run_id (it must never write)" >&2
+              exit 1
+            fi
+          fi
           if [ "${{ inputs.go_only }}" = "true" ]; then
-            if [ "$profile" != "jiejiebox" ] || [ "${{ inputs.publish }}" != "true" ] || [ -z "${{ inputs.reuse_run_id }}" ]; then
-              echo "go_only is only supported with profile=jiejiebox, publish=true and reuse_run_id (no native rebuild)" >&2
+            if [ "$profile" != "jiejiebox" ] || [ -z "${{ inputs.reuse_run_id }}" ] || { [ "${{ inputs.publish }}" != "true" ] && [ "${{ inputs.validate_only }}" != "true" ]; }; then
+              echo "go_only requires profile=jiejiebox, reuse_run_id, and publish=true or validate_only=true (no native rebuild)" >&2
               exit 1
             fi
           fi
@@ -115,7 +153,7 @@ jobs:
     # The glibc family. The daily profile builds only amd64 - the Linux target the product ships;
     # musl and the other architectures stay behind profile=full.
     needs: plan
-    if: needs.plan.outputs.profile != 'jiejiebox'
+    if: needs.plan.outputs.profile != 'jiejiebox' && needs.plan.outputs.build_native == 'true'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -133,6 +171,9 @@ jobs:
       - name: Get Chromium version
         id: chromium
         run: echo "version=$(cat naiveproxy/CHROMIUM_VERSION)" >> $GITHUB_OUTPUT
+      - name: Observe native runtime identity
+        id: native_runtime
+        run: go run ./cmd/build-naive native-identity runtime >> "$GITHUB_OUTPUT"
       - name: Regenerate Debian keyring
         run: |
           rm -f ./naiveproxy/src/build/linux/sysroot_scripts/keyring.gpg
@@ -145,13 +186,13 @@ jobs:
             naiveproxy/src/gn/out
             naiveproxy/src/chrome/build/pgo_profiles
             naiveproxy/src/out/sysroot-build
-          key: toolchain-linux-${{ matrix.arch }}-${{ steps.chromium.outputs.version }}-${{ hashFiles('naiveproxy/src/get-clang.sh', 'naiveproxy/src/get-sysroot.sh', 'naiveproxy/src/get-openwrt.sh', 'naiveproxy/src/DEPS', 'naiveproxy/src/tools/clang/scripts/update.py', 'naiveproxy/src/build/linux/sysroot_scripts/sysroot_creator.py', 'naiveproxy/src/build/linux/sysroot_scripts/reversion_glibc.py', 'naiveproxy/src/build/linux/sysroot_scripts/generated_package_lists/**', 'cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}
+          key: toolchain-linux-${{ matrix.arch }}-${{ steps.chromium.outputs.version }}-${{ needs.plan.outputs.native_source_digest }}-${{ needs.plan.outputs.native_recipe_digest }}-${{ steps.native_runtime.outputs.runtime_digest }}
       - name: Cache build artifacts
         id: build-cache
         uses: actions/cache@v4
         with:
           path: naiveproxy/src/out
-          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}-linux-${{ matrix.arch }}
+          key: naive-build-${{ needs.plan.outputs.native_source_digest }}-${{ needs.plan.outputs.native_recipe_digest }}-${{ steps.native_runtime.outputs.runtime_digest }}-linux-${{ matrix.arch }}
       - name: Cache ccache files
         if: steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v4
@@ -194,6 +235,8 @@ jobs:
         run: |
           go run ./cmd/build-naive --target=linux/${{ matrix.arch }} package --local
           go run ./cmd/build-naive --target=linux/${{ matrix.arch }} package
+      - name: Record producer-bound native input identity
+        run: go run ./cmd/build-naive --target=linux/${{ matrix.arch }} native-identity record
       - name: Download clang and sysroot
         run: go run ./cmd/build-naive --target=linux/${{ matrix.arch }} download-toolchain
       - name: Install QEMU for cross-platform testing
@@ -240,7 +283,7 @@ jobs:
 
   darwin:
     needs: plan
-    if: needs.plan.outputs.profile != 'jiejiebox' || needs.plan.outputs.reuse != 'true'
+    if: needs.plan.outputs.build_native == 'true' && (needs.plan.outputs.profile != 'jiejiebox' || needs.plan.outputs.reuse != 'true')
     # Both targets (darwin/arm64 and ios/arm64) are ARM64. Prefer the Apple Silicon
     # macos-15 runner; macos-15-intel is a manual capacity fallback only. The
     # install step below never invokes Homebrew: on Intel its bottles may build
@@ -262,12 +305,15 @@ jobs:
       - name: Get Chromium version
         id: chromium
         run: echo "version=$(cat naiveproxy/CHROMIUM_VERSION)" >> $GITHUB_OUTPUT
+      - name: Observe native runtime identity
+        id: native_runtime
+        run: go run ./cmd/build-naive native-identity runtime >> "$GITHUB_OUTPUT"
       - name: Cache build artifacts
         id: build-cache
         uses: actions/cache@v4
         with:
           path: naiveproxy/src/out
-          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}-${{ matrix.name }}
+          key: naive-build-${{ needs.plan.outputs.native_source_digest }}-${{ needs.plan.outputs.native_recipe_digest }}-${{ steps.native_runtime.outputs.runtime_digest }}-${{ matrix.name }}
       - name: Cache ccache files
         if: steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v4
@@ -309,6 +355,8 @@ jobs:
         run: |
           go run ./cmd/build-naive --target=${{ matrix.target }} package --local
           go run ./cmd/build-naive --target=${{ matrix.target }} package
+      - name: Record producer-bound native input identity
+        run: go run ./cmd/build-naive --target=${{ matrix.target }} native-identity record --requested-macos-runner=${{ inputs.macos_runner || 'macos-15' }}
       - name: Build and run test binary
         if: matrix.target == 'darwin/arm64'
         run: |
@@ -325,7 +373,7 @@ jobs:
 
   windows:
     needs: plan
-    if: needs.plan.outputs.profile != 'jiejiebox' || needs.plan.outputs.reuse != 'true'
+    if: needs.plan.outputs.build_native == 'true' && (needs.plan.outputs.profile != 'jiejiebox' || needs.plan.outputs.reuse != 'true')
     runs-on: windows-2022
     env:
       SCCACHE_ARM64_VERSION: 0.12.0
@@ -347,12 +395,16 @@ jobs:
         id: chromium
         shell: bash
         run: echo "version=$(cat naiveproxy/CHROMIUM_VERSION)" >> $GITHUB_OUTPUT
+      - name: Observe native runtime identity
+        id: native_runtime
+        shell: bash
+        run: go run ./cmd/build-naive native-identity runtime >> "$GITHUB_OUTPUT"
       - name: Cache build artifacts
         id: build-cache
         uses: actions/cache@v4
         with:
           path: naiveproxy/src/out
-          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}-windows-${{ matrix.arch }}
+          key: naive-build-${{ needs.plan.outputs.native_source_digest }}-${{ needs.plan.outputs.native_recipe_digest }}-${{ steps.native_runtime.outputs.runtime_digest }}-windows-${{ matrix.arch }}
       - name: Install tools
         if: steps.build-cache.outputs.cache-hit != 'true'
         run: |
@@ -403,6 +455,8 @@ jobs:
         run: sccache -s
       - name: Package
         run: go run ./cmd/build-naive --target=windows/${{ matrix.arch }} package
+      - name: Record producer-bound native input identity
+        run: go run ./cmd/build-naive --target=windows/${{ matrix.arch }} native-identity record
       - name: Build and run test binary
         if: matrix.arch != 'arm64'
         shell: bash
@@ -424,7 +478,7 @@ jobs:
 
   android:
     needs: plan
-    if: needs.plan.outputs.profile != 'jiejiebox' || needs.plan.outputs.reuse != 'true'
+    if: needs.plan.outputs.build_native == 'true' && (needs.plan.outputs.profile != 'jiejiebox' || needs.plan.outputs.reuse != 'true')
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -442,12 +496,15 @@ jobs:
       - name: Get Chromium version
         id: chromium
         run: echo "version=$(cat naiveproxy/CHROMIUM_VERSION)" >> $GITHUB_OUTPUT
+      - name: Observe native runtime identity
+        id: native_runtime
+        run: go run ./cmd/build-naive native-identity runtime >> "$GITHUB_OUTPUT"
       - name: Cache build artifacts
         id: build-cache
         uses: actions/cache@v4
         with:
           path: naiveproxy/src/out
-          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}-android-${{ matrix.arch }}
+          key: naive-build-${{ needs.plan.outputs.native_source_digest }}-${{ needs.plan.outputs.native_recipe_digest }}-${{ steps.native_runtime.outputs.runtime_digest }}-android-${{ matrix.arch }}
       - name: Cache ccache files
         if: steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v4
@@ -488,6 +545,8 @@ jobs:
         run: |
           go run ./cmd/build-naive --target=android/${{ matrix.arch }} package --local
           go run ./cmd/build-naive --target=android/${{ matrix.arch }} package
+      - name: Record producer-bound native input identity
+        run: go run ./cmd/build-naive --target=android/${{ matrix.arch }} native-identity record
       - name: Setup Android NDK
         uses: nttld/setup-ndk@v1
         id: setup-ndk
@@ -508,7 +567,7 @@ jobs:
 
   linux-musl:
     needs: plan
-    if: needs.plan.outputs.profile == 'full'
+    if: needs.plan.outputs.profile == 'full' && needs.plan.outputs.build_native == 'true'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -527,6 +586,9 @@ jobs:
       - name: Get Chromium version
         id: chromium
         run: echo "version=$(cat naiveproxy/CHROMIUM_VERSION)" >> $GITHUB_OUTPUT
+      - name: Observe native runtime identity
+        id: native_runtime
+        run: go run ./cmd/build-naive native-identity runtime >> "$GITHUB_OUTPUT"
       - name: Cache toolchain
         uses: actions/cache@v4
         with:
@@ -535,13 +597,13 @@ jobs:
             naiveproxy/src/gn/out
             naiveproxy/src/chrome/build/pgo_profiles
             naiveproxy/src/out/sysroot-build
-          key: toolchain-linux-musl-${{ matrix.arch }}-${{ steps.chromium.outputs.version }}-${{ hashFiles('naiveproxy/src/get-clang.sh', 'naiveproxy/src/get-sysroot.sh', 'naiveproxy/src/get-openwrt.sh', 'naiveproxy/src/DEPS', 'naiveproxy/src/tools/clang/scripts/update.py', 'naiveproxy/src/build/linux/sysroot_scripts/sysroot_creator.py', 'naiveproxy/src/build/linux/sysroot_scripts/reversion_glibc.py', 'naiveproxy/src/build/linux/sysroot_scripts/generated_package_lists/**', 'cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}
+          key: toolchain-linux-musl-${{ matrix.arch }}-${{ steps.chromium.outputs.version }}-${{ needs.plan.outputs.native_source_digest }}-${{ needs.plan.outputs.native_recipe_digest }}-${{ steps.native_runtime.outputs.runtime_digest }}
       - name: Cache build artifacts
         id: build-cache
         uses: actions/cache@v4
         with:
           path: naiveproxy/src/out
-          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}-linux-musl-${{ matrix.arch }}
+          key: naive-build-${{ needs.plan.outputs.native_source_digest }}-${{ needs.plan.outputs.native_recipe_digest }}-${{ steps.native_runtime.outputs.runtime_digest }}-linux-musl-${{ matrix.arch }}
       - name: Cache ccache files
         if: steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v4
@@ -581,6 +643,8 @@ jobs:
         run: |
           go run ./cmd/build-naive --target=linux/${{ matrix.arch }} --libc=musl package --local
           go run ./cmd/build-naive --target=linux/${{ matrix.arch }} --libc=musl package
+      - name: Record producer-bound native input identity
+        run: go run ./cmd/build-naive --target=linux/${{ matrix.arch }} --libc=musl native-identity record
       - name: Download toolchain
         run: go run ./cmd/build-naive --target=linux/${{ matrix.arch }} --libc=musl download-toolchain
       - name: Install QEMU for cross-platform testing
@@ -619,7 +683,7 @@ jobs:
   integration-test:
     # Full-profile only: its matrix consumes the Linux and Intel artifacts, which the daily profile
     # does not build.
-    if: needs.plan.outputs.profile == 'full'
+    if: needs.plan.outputs.profile == 'full' && needs.plan.outputs.build_native == 'true'
     needs: [plan, linux, darwin, windows]
     strategy:
       fail-fast: false
@@ -699,6 +763,10 @@ jobs:
         id: chromium
         shell: bash
         run: echo "version=$(cat naiveproxy/CHROMIUM_VERSION)" >> $GITHUB_OUTPUT
+      - name: Observe native runtime identity
+        id: native_runtime
+        shell: bash
+        run: go run ./cmd/build-naive native-identity runtime >> "$GITHUB_OUTPUT"
 
       # Linux: restore toolchain cache (needed for env command)
       - name: Restore toolchain cache (Linux)
@@ -710,7 +778,7 @@ jobs:
             naiveproxy/src/gn/out
             naiveproxy/src/chrome/build/pgo_profiles
             naiveproxy/src/out/sysroot-build
-          key: toolchain-linux-${{ contains(matrix.target, 'arm64') && 'arm64' || 'amd64' }}-${{ steps.chromium.outputs.version }}-${{ hashFiles('naiveproxy/src/get-clang.sh', 'naiveproxy/src/get-sysroot.sh', 'naiveproxy/src/get-openwrt.sh', 'naiveproxy/src/DEPS', 'naiveproxy/src/tools/clang/scripts/update.py', 'naiveproxy/src/build/linux/sysroot_scripts/sysroot_creator.py', 'naiveproxy/src/build/linux/sysroot_scripts/reversion_glibc.py', 'naiveproxy/src/build/linux/sysroot_scripts/generated_package_lists/**', 'cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}
+          key: toolchain-linux-${{ contains(matrix.target, 'arm64') && 'arm64' || 'amd64' }}-${{ steps.chromium.outputs.version }}-${{ needs.plan.outputs.native_source_digest }}-${{ needs.plan.outputs.native_recipe_digest }}-${{ steps.native_runtime.outputs.runtime_digest }}
 
       - name: Download toolchain (Linux)
         if: runner.os == 'Linux'
@@ -808,7 +876,7 @@ jobs:
     if: |
       always() && !cancelled() && !contains(needs.*.result, 'failure')
       && github.event_name == 'workflow_dispatch'
-      && inputs.publish
+      && (inputs.publish || inputs.validate_only)
       && inputs.profile == 'jiejiebox'
       && !contains(github.event.head_commit.message, '[skip publish]')
     needs: [plan, linux, linux-musl, darwin, windows, android, integration-test]
@@ -884,12 +952,13 @@ jobs:
           set -euo pipefail
           seed_sha=$(gh api "repos/${{ github.repository }}/actions/runs/${REUSE_RUN_ID}" --jq .head_sha)
           echo "seed run ${REUSE_RUN_ID}: head_sha=${seed_sha}, this run=${GITHUB_SHA}"
-          # The patch that adds this input changes no native-input file, so the seed commit
-          # generally differs from GITHUB_SHA by workflow/build-naive changes. Compare the inputs
-          # that actually produce the native archives instead of comparing commit ids.
+          # Compare the single authoritative native source + producer-recipe identity,
+          # not a hand-maintained subset of paths and not raw commit ids. A missing path,
+          # unknown base or changed runner/build recipe is a rebuild decision and fails here.
           git fetch --no-tags --depth=1 origin "${seed_sha}"
-          if ! git diff --quiet "${seed_sha}" "${GITHUB_SHA}" -- naiveproxy cmd/build-naive/cmd_build.go cmd/build-naive/cmd.go; then
-            git diff --stat "${seed_sha}" "${GITHUB_SHA}" -- naiveproxy cmd/build-naive/cmd_build.go cmd/build-naive/cmd.go >&2
+          decision=$(go run ./cmd/build-naive native-identity classify --event push --base "${seed_sha}" --head HEAD)
+          printf '%s\n' "${decision}"
+          if ! grep -qx 'build_native=false' <<<"${decision}" || ! grep -q '^native_reason=native-inputs-unchanged$' <<<"${decision}"; then
             echo "the reusable artifacts were built from different native inputs" >&2
             exit 1
           fi
@@ -1098,6 +1167,7 @@ jobs:
           ls -laR lib/ include/ include_cgo.go
 
       - name: Configure git
+        if: inputs.publish
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -1112,6 +1182,7 @@ jobs:
           fi
 
       - name: Archive the previous published tip
+        if: inputs.publish
         # The untouched lib modules stay in all/go.mod at their previous pseudo-versions. Those
         # versions name commits in the previous go-branch history, so that history must remain
         # reachable after the force push below.
@@ -1130,6 +1201,9 @@ jobs:
           fi
 
       - name: Publish
+        if: inputs.publish || inputs.validate_only
+        env:
+          NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id || github.run_id }}
         run: |
           set -euo pipefail
           if [ "${{ inputs.profile || 'main' }}" != "jiejiebox" ]; then
@@ -1143,10 +1217,47 @@ jobs:
           if [ "${{ inputs.go_only || 'false' }}" = "true" ]; then
             extra+=(--go-only)
           fi
+          if [ "${{ inputs.validate_only || 'false' }}" = "true" ]; then
+            extra+=(--validate-only --candidate-dir "${RUNNER_TEMP}/e07-candidate")
+          fi
           go run ./cmd/build-naive publish --branch "${TARGET_BRANCH}" "${extra[@]}"
+
+      - name: Upload the validated artifact manifest for cross-platform checks
+        if: inputs.validate_only
+        uses: actions/upload-artifact@v4
+        with:
+          name: e07-native-artifacts-manifest
+          path: cronet-artifacts-manifest.json
+          retention-days: 1
+
+      - name: Setup Android NDK for validate-only link checks
+        if: inputs.validate_only
+        uses: nttld/setup-ndk@v1
+        id: e07-ndk
+        with:
+          ndk-version: r28
+
+      - name: Check candidate Go link/ABI for Android
+        if: inputs.validate_only
+        env:
+          NATIVE_CANDIDATE_DIR: ${{ runner.temp }}/e07-candidate
+          NDK_TOOLCHAIN: ${{ steps.e07-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin
+        run: |
+          set -euo pipefail
+          bash scripts/ci/check-native-link.sh android_arm64 android arm64 test \
+            "$NDK_TOOLCHAIN/aarch64-linux-android23-clang"
+          bash scripts/ci/check-native-link.sh android_amd64 android amd64 test \
+            "$NDK_TOOLCHAIN/x86_64-linux-android23-clang"
+
+      - name: Check candidate Go link/ABI for Windows purego
+        if: inputs.validate_only
+        env:
+          NATIVE_CANDIDATE_DIR: ${{ runner.temp }}/e07-candidate
+        run: bash scripts/ci/check-native-link.sh windows_amd64 windows amd64 test
 
       - name: Record the published revision
         id: published
+        if: inputs.publish
         run: |
           set -euo pipefail
           commit=$(git ls-remote origin "refs/heads/${TARGET_BRANCH}" | cut -f1)
@@ -1157,6 +1268,89 @@ jobs:
           echo "branch=${TARGET_BRANCH}" >> "$GITHUB_OUTPUT"
           echo "commit=${commit}" >> "$GITHUB_OUTPUT"
           echo "published ${TARGET_BRANCH} at ${commit}"
+
+  validate-only-apple:
+    # A macOS runner is required to link cgo against the real Apple SDKs. This
+    # consumes the already-validated manifest from the dry-run job; it never
+    # compiles Chromium or writes a ref. It is skipped for a normal publication.
+    needs: [plan, publish]
+    if: |
+      always() && !cancelled()
+      && inputs.validate_only
+      && needs.publish.result == 'success'
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    timeout-minutes: 30
+    env:
+      TARGET_BRANCH: ${{ github.ref_name == 'main' && 'go' || 'go_dev' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ^1.25
+      - name: Download the validated artifact manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: e07-native-artifacts-manifest
+      - name: Download reusable Android arm64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cronet-android-arm64
+          path: artifacts/cronet-android-arm64
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+      - name: Download reusable Android amd64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cronet-android-amd64
+          path: artifacts/cronet-android-amd64
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+      - name: Download reusable Windows amd64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cronet-windows-amd64
+          path: artifacts/cronet-windows-amd64
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+      - name: Download reusable Darwin arm64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cronet-darwin-arm64
+          path: artifacts/cronet-darwin-arm64
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+      - name: Download reusable iOS arm64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cronet-ios-arm64
+          path: artifacts/cronet-ios-arm64
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+      - name: Merge validated artifacts into the candidate checkout
+        run: |
+          set -euo pipefail
+          for dir in artifacts/cronet-*/; do cp -r "$dir"/* .; done
+      - name: Fetch the previous published tree without writing it
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+      - name: Validate and materialize the go-only candidate
+        env:
+          NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id }}
+        run: |
+          set -euo pipefail
+          go run ./cmd/build-naive publish --branch "${TARGET_BRANCH}" \
+            --targets "android_arm64,android_amd64,windows_amd64,darwin_arm64,ios_arm64" \
+            --previous-ref "origin/${TARGET_BRANCH}" \
+            --artifact-manifest cronet-artifacts-manifest.json \
+            --go-only --validate-only --candidate-dir "${RUNNER_TEMP}/e07-candidate"
+      - name: Check candidate Go link/ABI for Darwin arm64 and iOS arm64
+        env:
+          NATIVE_CANDIDATE_DIR: ${{ runner.temp }}/e07-candidate
+        run: |
+          set -euo pipefail
+          bash scripts/ci/check-native-link.sh darwin_arm64 darwin arm64 test
+          bash scripts/ci/check-native-link.sh ios_arm64 ios arm64 ios-c-archive
 
   consume:
     # Building a library is not the same as shipping it. This job consumes the branch the publish step
