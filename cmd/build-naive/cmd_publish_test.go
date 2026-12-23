@@ -317,13 +317,21 @@ func mustInt64Fixture(t *testing.T, value string) int64 {
 }
 
 func fixtureNativeToolchain(target string) nativeToolchainIdentity {
+	hostOS, ok := expectedBuildHostOSForTarget(target)
+	if !ok {
+		panic("fixture target is not known: " + target)
+	}
+	outputDirectory, ok := expectedOutputDirectoryForTarget(target)
+	if !ok {
+		panic("fixture target has no output directory: " + target)
+	}
 	observedRuntime := nativeRuntimeIdentity{
 		SchemaVersion: nativeIdentitySchemaVersion,
-		GOOS:          expectedControlledHostOS(target),
+		GOOS:          hostOS,
 		GOARCH:        "amd64",
 		Environment:   []string{"ImageOS=fixture", "ImageVersion=fixture-1"},
 		Probes: []nativeProbe{
-			{Name: "go version", Status: "ok", Output: "go version go1.25.5 " + expectedControlledHostOS(target) + "/amd64"},
+			{Name: "go version", Status: "ok", Output: "go version go1.25.5 " + hostOS + "/amd64"},
 		},
 	}
 	runtimeSHA, err := runtimeIdentityDigest(observedRuntime)
@@ -333,8 +341,8 @@ func fixtureNativeToolchain(target string) nativeToolchainIdentity {
 	observedRuntime.SHA256 = runtimeSHA
 	return nativeToolchainIdentity{
 		SchemaVersion:   nativeIdentitySchemaVersion,
-		OutputDirectory: expectedControlledOutputDirectory(target),
-		GOOS:            expectedControlledHostOS(target),
+		OutputDirectory: outputDirectory,
+		GOOS:            hostOS,
 		GOARCH:          "amd64",
 		Runtime:         observedRuntime,
 		RuntimeSHA256:   runtimeSHA,

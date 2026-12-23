@@ -82,6 +82,7 @@ JiejieBox 的 `RELEASE-WINDOWS.md` §1 受控流程（`cronet_native.policy = co
 
 - native 输入使用 `native-identity` 的唯一权威清单：`naiveproxy` gitlink、build-naive 实际编译的全部非测试 Go 文件、根 `go.mod`/`go.sum`（构建器依赖）；workflow recipe 覆盖整个 preamble（事件、dispatch input schema/defaults、top env 等）、生成矩阵的 `plan` job 和五个 producer job。源码、recipe 必须与上一 published `go` 树相同；矩阵或构建器依赖变化会失效缓存并拒绝错误复用；
 - 生产 job 把实际观察到的 runner/Go/ninja/ccache/sccache/SDK 环境和真实 Chromium clang/gn 版本写入缓存输出内的 toolchain 记录，并把**完整观察值（含版本文本）嵌入**每个 artifact 的 `lib/<target>/native-input-identity.json`；publisher 从这些明文值重算 runtime/toolchain 摘要，缺失或篡改拒绝，不是只信摘要。记录还包含 repository、run id/attempt、producer commit、workflow ref/path、head branch、ref/event/job；publish 前由只读 GitHub API 拉取选中 run 的该 attempt、workflow 元数据、分页完整 jobs（含 steps/status/conclusion）。当前 run 的工件允许 run 仍为 `in_progress`（不形成要求自身 workflow 已完成的循环）；历史 `reuse_run_id` 必须整个 run `completed/success`，并校验五目标对应 job 成功完成；
+- 非发布目标的记录校验由仓库 `allTargets` 及 Linux musl/openwrt 变体动态派生，覆盖 main/full 的 Linux 各架构、Android、Windows、Darwin、iOS/tvOS 与 simulator；发布仍只接受 `controlledPublishTargets` 的五个 JiejieBox 目标，未知目标记录拒绝；
 - 五个受控 artifact 的 native payload 必须与上一 `go` 树的对应字节完全相同；发布前按 manifest 的 SHA-256/大小逐个核对，manifest 仍由当前 `main` 的已下载 artifact 验证；
 - `go` 树的 `lib`、`include`、`include_cgo.go`、`all` 全部沿用上一发布树；不覆盖重新打包产生的 metadata，不修改任何 lib 模块的 `go.mod` 或其已有版本；
 - 只生成新的 root module（及引用新 root、沿用旧 lib 版本的 `all` 模块）版本。任何 native 输入或 payload 变化、任何 lib/include 变更都会拒绝该模式，应走普通发布/重建。

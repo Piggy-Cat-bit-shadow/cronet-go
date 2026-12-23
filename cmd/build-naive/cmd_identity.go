@@ -476,33 +476,55 @@ func validateNativeIdentityRecord(record nativeIdentityRecord, target string) er
 	return nil
 }
 
-func expectedControlledOutputDirectory(target string) string {
-	switch target {
-	case "android_arm64":
-		return "out/cronet-android-arm64"
-	case "android_amd64":
-		return "out/cronet-android-x64"
-	case "windows_amd64":
-		return "out/cronet-win-x64"
-	case "darwin_arm64":
-		return "out/cronet-mac-arm64"
-	case "ios_arm64":
-		return "out/cronet-iphoneos-arm64"
-	default:
-		return ""
+// identityTargetVariants is derived from the authoritative allTargets table.
+// Linux also has its supported musl/openwrt variant (same transformation as
+// applyLibc). This is used only to validate a producer's own record/runtime;
+// the publication contract remains the separate five controlled targets.
+func identityTargetVariants() []Target {
+	variants := append([]Target(nil), allTargets...)
+	for _, target := range allTargets {
+		if target.GOOS != "linux" {
+			continue
+		}
+		musl := target
+		musl.OS = "openwrt"
+		musl.Libc = "musl"
+		variants = append(variants, musl)
 	}
+	return variants
 }
 
-func expectedControlledHostOS(target string) string {
-	switch target {
-	case "android_arm64", "android_amd64":
-		return "linux"
-	case "windows_amd64":
-		return "windows"
-	case "darwin_arm64", "ios_arm64":
-		return "darwin"
+func targetForLibraryDirectoryName(name string) (Target, bool) {
+	for _, target := range identityTargetVariants() {
+		if getLibraryDirectoryName(target) == name {
+			return target, true
+		}
+	}
+	return Target{}, false
+}
+
+func expectedOutputDirectoryForTarget(targetName string) (string, bool) {
+	target, ok := targetForLibraryDirectoryName(targetName)
+	if !ok {
+		return "", false
+	}
+	return getOutputDirectory(target), true
+}
+
+func expectedBuildHostOSForTarget(targetName string) (string, bool) {
+	target, ok := targetForLibraryDirectoryName(targetName)
+	if !ok {
+		return "", false
+	}
+	switch target.GOOS {
+	case "darwin", "ios":
+		return "darwin", true
+	case "windows":
+		return "windows", true
+	case "android", "linux":
+		return "linux", true
 	default:
-		return ""
+		return "", false
 	}
 }
 
@@ -524,11 +546,13 @@ func validateRecordedToolchain(record nativeIdentityRecord, target string) error
 	if toolchain.SchemaVersion != nativeIdentitySchemaVersion {
 		return fmt.Errorf("target %s recorded toolchain has unsupported schema_version %d", target, toolchain.SchemaVersion)
 	}
-	if expected := expectedControlledOutputDirectory(target); expected == "" || toolchain.OutputDirectory != expected {
-		return fmt.Errorf("target %s recorded toolchain directory %q does not match expected %q", target, toolchain.OutputDirectory, expected)
+	expectedDirectory, knownTarget := expectedOutputDirectoryForTarget(target)
+	if !knownTarget || toolchain.OutputDirectory != expectedDirectory {
+		return fmt.Errorf("target %s recorded toolchain directory %q does not match expected %q", target, toolchain.OutputDirectory, expectedDirectory)
 	}
-	if toolchain.GOOS != expectedControlledHostOS(target) {
-		return fmt.Errorf("target %s recorded host os %q does not match expected %q", target, toolchain.GOOS, expectedControlledHostOS(target))
+	expectedHost, knownTarget := expectedBuildHostOSForTarget(target)
+	if !knownTarget || toolchain.GOOS != expectedHost {
+		return fmt.Errorf("target %s recorded host os %q does not match expected %q", target, toolchain.GOOS, expectedHost)
 	}
 	if toolchain.Runtime.SchemaVersion != nativeIdentitySchemaVersion || toolchain.Runtime.SHA256 != record.RuntimeSHA256 {
 		return fmt.Errorf("target %s recorded runtime schema/digest does not match native identity", target)
