@@ -293,6 +293,51 @@ func TestRecordUsesObservedToolchainRuntimeNotCallerSuppliedLabel(t *testing.T) 
 	}
 }
 
+func TestChromiumNativeToolchainProbePathsPerHostOS(t *testing.T) {
+	root := filepath.Join("fixture", "naiveproxy", "src")
+	for _, tc := range []struct {
+		host      string
+		wantClang string
+		wantGN    string
+	}{
+		{host: "windows", wantClang: "third_party/llvm-build/Release+Asserts/bin/clang-cl.exe", wantGN: "gn/out/gn.exe"},
+		{host: "linux", wantClang: "third_party/llvm-build/Release+Asserts/bin/clang", wantGN: "gn/out/gn"},
+		{host: "darwin", wantClang: "third_party/llvm-build/Release+Asserts/bin/clang", wantGN: "gn/out/gn"},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			clang, gn, err := chromiumNativeToolchainProbePaths(root, tc.host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := filepath.ToSlash(clang); !strings.HasSuffix(got, "/"+tc.wantClang) {
+				t.Errorf("clang probe path = %q, want suffix %q", got, tc.wantClang)
+			}
+			if got := filepath.ToSlash(gn); !strings.HasSuffix(got, "/"+tc.wantGN) {
+				t.Errorf("gn probe path = %q, want suffix %q", got, tc.wantGN)
+			}
+			if tc.host == "windows" && filepath.Base(clang) != "clang-cl.exe" {
+				t.Errorf("Windows probe used %q, but Chromium's Win bundle ships clang-cl.exe", filepath.Base(clang))
+			}
+		})
+	}
+	if _, _, err := chromiumNativeToolchainProbePaths(root, "plan9"); err == nil {
+		t.Error("unknown host OS must not silently select a toolchain probe")
+	}
+}
+
+func TestChromiumNativeToolchainProbePathsKeepLinuxAndDarwinNames(t *testing.T) {
+	root := t.TempDir()
+	for _, host := range []string{"linux", "darwin"} {
+		clang, gn, err := chromiumNativeToolchainProbePaths(root, host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Base(clang) != "clang" || filepath.Base(gn) != "gn" {
+			t.Errorf("%s probes = %q / %q, want Unix clang/gn names", host, clang, gn)
+		}
+	}
+}
+
 func TestNativeIdentityRecordRejectsForgeryAndUnknowns(t *testing.T) {
 	directory := setupPreviousRefRestoreFixture(t)
 	record, err := readNativeIdentityRecord(filepath.Join(directory, filepath.FromSlash(nativeIdentityRecordPath("darwin_arm64"))))

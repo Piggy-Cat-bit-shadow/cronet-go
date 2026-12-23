@@ -699,12 +699,30 @@ type nativeToolchainIdentity struct {
 // writeNativeToolchainIdentity stores the actual compiler/gn versions in the
 // cached src/out directory. A build-cache hit cannot invent a new toolchain:
 // it has to restore the observations written by the job that produced it.
+//
+// Chromium's Windows clang bundle ships clang-cl.exe, not clang.exe (the
+// latter name is only used by get-clang.sh's missing-file check and never
+// exists in this archive). Probe the driver that GN actually uses there.
+func chromiumNativeToolchainProbePaths(srcDirectory, hostGOOS string) (clang, gn string, err error) {
+	var clangRelative, gnRelative string
+	switch hostGOOS {
+	case "windows":
+		clangRelative = "third_party/llvm-build/Release+Asserts/bin/clang-cl.exe"
+		gnRelative = "gn/out/gn.exe"
+	case "linux", "darwin":
+		clangRelative = "third_party/llvm-build/Release+Asserts/bin/clang"
+		gnRelative = "gn/out/gn"
+	default:
+		return "", "", fmt.Errorf("unsupported native toolchain host %q", hostGOOS)
+	}
+	return filepath.Join(srcDirectory, filepath.FromSlash(clangRelative)),
+		filepath.Join(srcDirectory, filepath.FromSlash(gnRelative)), nil
+}
+
 func writeNativeToolchainIdentity(srcDirectory, outputDirectory string) error {
-	clang := filepath.Join(srcDirectory, "third_party/llvm-build/Release+Asserts/bin/clang")
-	gn := filepath.Join(srcDirectory, "gn/out/gn")
-	if runtime.GOOS == "windows" {
-		clang += ".exe"
-		gn += ".exe"
+	clang, gn, err := chromiumNativeToolchainProbePaths(srcDirectory, runtime.GOOS)
+	if err != nil {
+		return err
 	}
 	observedRuntime := captureNativeRuntime()
 	if observedRuntime.SHA256 == "" {
