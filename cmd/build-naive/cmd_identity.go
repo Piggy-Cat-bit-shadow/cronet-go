@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -36,6 +37,8 @@ const nativeToolchainFileName = "native-toolchain-identity.json"
 // vary those without changing native bytes.
 var nativeSourcePaths = []string{
 	"naiveproxy",
+	"go.mod",
+	"go.sum",
 	"cmd/build-naive/cmd.go",
 	"cmd/build-naive/cmd_build.go",
 	"cmd/build-naive/cmd_download_toolchain.go",
@@ -43,11 +46,50 @@ var nativeSourcePaths = []string{
 	"cmd/build-naive/cmd_package.go",
 }
 
-// nativeRecipeJobs are the only workflow jobs that produce or package native
-// archives. Their raw blocks and the workflow's top-level env are hashed as a
-// recipe. Editing publish/plan/consume bookkeeping must not invalidate native
-// caches; editing a producer command, runner, action or environment must.
-var nativeRecipeJobs = []string{"linux", "linux-musl", "darwin", "windows", "android"}
+// nativeSourcePathsAt returns the fixed above plus every non-test Go file that
+// compiles into cmd/build-naive. New builder source files cannot silently fall
+// outside the identity: listing the actual tree catches them automatically.
+func nativeSourcePathsAt(directory, ref string) ([]string, error) {
+	paths := append([]string(nil), nativeSourcePaths...)
+	seen := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		seen[path] = true
+	}
+	// Optional Go workspace/vendor inputs become part of the builder identity
+	// only when present. Their tree object names cover their full contents.
+	for _, optional := range []string{"go.work", "go.work.sum", "vendor"} {
+		output, err := gitNativeIdentityOutput(directory, "ls-tree", "--name-only", ref, "--", optional)
+		if err != nil {
+			return nil, fmt.Errorf("probe optional builder input %s at %s: %w", optional, ref, err)
+		}
+		if strings.TrimSpace(string(output)) != "" && !seen[optional] {
+			seen[optional] = true
+			paths = append(paths, optional)
+		}
+	}
+	output, err := gitNativeIdentityOutput(directory, "ls-tree", "-r", "-z", "--name-only", ref, "--", "cmd/build-naive")
+	if err != nil {
+		return nil, fmt.Errorf("list builder source files at %s: %w", ref, err)
+	}
+	var dynamic []string
+	for _, name := range strings.Split(strings.TrimRight(string(output), "\x00"), "\x00") {
+		if name == "" || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") || seen[name] {
+			continue
+		}
+		seen[name] = true
+		dynamic = append(dynamic, name)
+	}
+	sort.Strings(dynamic)
+	return append(paths, dynamic...), nil
+}
+
+// nativeRecipeJobs are the workflow jobs that either emit producer matrix
+// parameters or produce/package native archives. The plan job is part of the
+// recipe because its shell decides target/CC matrices and profile semantics.
+// The whole workflow preamble (events, dispatch inputs/defaults, top env,
+// permissions and concurrency) is hashed too. Publication-only job bodies stay
+// out so a publisher bookkeeping edit alone does not relabel native inputs.
+var nativeRecipeJobs = []string{"plan", "linux", "linux-musl", "darwin", "windows", "android"}
 
 var nativeJobHeading = regexp.MustCompile(`^  ([A-Za-z0-9_-]+):[[:space:]]*$`)
 
@@ -72,12 +114,16 @@ func staticNativeIdentityAt(directory, ref string) (nativeStaticIdentity, error)
 	if strings.TrimSpace(ref) == "" {
 		ref = "HEAD"
 	}
-	args := append([]string{"ls-tree", "-z", ref, "--"}, nativeSourcePaths...)
+	sourcePaths, err := nativeSourcePathsAt(directory, ref)
+	if err != nil {
+		return nativeStaticIdentity{}, err
+	}
+	args := append([]string{"ls-tree", "-z", ref, "--"}, sourcePaths...)
 	output, err := gitNativeIdentityOutput(directory, args...)
 	if err != nil {
 		return nativeStaticIdentity{}, fmt.Errorf("read native source tree at %s: %w", ref, err)
 	}
-	entries := make(map[string]nativeSourceEntry, len(nativeSourcePaths))
+	entries := make(map[string]nativeSourceEntry, len(sourcePaths))
 	for _, raw := range bytes.Split(output, []byte{0}) {
 		if len(raw) == 0 {
 			continue
@@ -95,16 +141,16 @@ func staticNativeIdentityAt(directory, ref string) (nativeStaticIdentity, error)
 		}
 		entries[parts[1]] = nativeSourceEntry{Path: parts[1], Mode: fields[0], Type: fields[1], Object: fields[2]}
 	}
-	ordered := make([]nativeSourceEntry, 0, len(nativeSourcePaths))
-	for _, path := range nativeSourcePaths {
+	ordered := make([]nativeSourceEntry, 0, len(sourcePaths))
+	for _, path := range sourcePaths {
 		entry, ok := entries[path]
 		if !ok {
 			return nativeStaticIdentity{}, fmt.Errorf("native source input %q is missing at %s", path, ref)
 		}
 		ordered = append(ordered, entry)
 	}
-	if len(entries) != len(nativeSourcePaths) {
-		return nativeStaticIdentity{}, fmt.Errorf("native source inventory has %d entries, expected %d", len(entries), len(nativeSourcePaths))
+	if len(entries) != len(sourcePaths) {
+		return nativeStaticIdentity{}, fmt.Errorf("native source inventory has %d entries, expected %d", len(entries), len(sourcePaths))
 	}
 	workflow, err := gitNativeIdentityOutput(directory, "show", ref+":"+nativeIdentityWorkflow)
 	if err != nil {
@@ -195,22 +241,18 @@ func nativeRecipeDigest(workflow []byte) (string, error) {
 			_, _ = io.WriteString(hash, line+"\n")
 		}
 	}
-	// Top-level env affects ccache/sccache and cache policy. Include it in full.
-	_, _ = io.WriteString(hash, "top-level env\n")
-	for index := 0; index < start-1; index++ {
-		if lines[index] != "env:" {
-			continue
-		}
-		for _, line := range lines[index : start-1] {
-			_, _ = io.WriteString(hash, line+"\n")
-		}
-		break
+	// Events, dispatch input schema/defaults, top-level env, permissions and
+	// concurrency are all consumed before the producer plan can run.
+	_, _ = io.WriteString(hash, "workflow preamble\n")
+	for _, line := range lines[:start-1] {
+		_, _ = io.WriteString(hash, line+"\n")
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 type nativeChangeDecision struct {
 	BuildNative bool
+	GoChanged   bool
 	Reason      string
 	Identity    nativeStaticIdentity
 }
@@ -230,17 +272,20 @@ func classifyNativeChange(directory, event, base, head string) (nativeChangeDeci
 	decision := nativeChangeDecision{Identity: headIdentity}
 	if event == "workflow_dispatch" {
 		decision.BuildNative = true
+		decision.GoChanged = true
 		decision.Reason = "manual-dispatch"
 		return decision, nil
 	}
 	if event != "push" && event != "pull_request" {
 		decision.BuildNative = true
+		decision.GoChanged = true
 		decision.Reason = "unknown-event"
 		return decision, nil
 	}
 	base = strings.TrimSpace(strings.ToLower(base))
 	if !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(base) || base == strings.Repeat("0", 40) {
 		decision.BuildNative = true
+		decision.GoChanged = true
 		decision.Reason = "unknown-base"
 		return decision, nil
 	}
@@ -248,12 +293,14 @@ func classifyNativeChange(directory, event, base, head string) (nativeChangeDeci
 	command.Dir = directory
 	if err := command.Run(); err != nil {
 		decision.BuildNative = true
+		decision.GoChanged = true
 		decision.Reason = "unknown-base"
 		return decision, nil
 	}
 	baseIdentity, err := staticNativeIdentityAt(directory, base)
 	if err != nil {
 		decision.BuildNative = true
+		decision.GoChanged = true
 		decision.Reason = "unknown-base-identity"
 		return decision, nil
 	}
@@ -266,6 +313,16 @@ func classifyNativeChange(directory, event, base, head string) (nativeChangeDeci
 		decision.Reason = "native-recipe-changed"
 	default:
 		decision.Reason = "native-inputs-unchanged"
+	}
+	changedPaths, err := gitNativeIdentityOutput(directory, "diff", "--name-only", "-z", base, head)
+	if err != nil {
+		return nativeChangeDecision{}, fmt.Errorf("list changed paths for Go validation: %w", err)
+	}
+	for _, path := range strings.Split(strings.TrimRight(string(changedPaths), "\x00"), "\x00") {
+		if strings.HasSuffix(path, ".go") || path == "go.mod" || path == "go.sum" || path == "go.work" || path == "go.work.sum" {
+			decision.GoChanged = true
+			break
+		}
 	}
 	return decision, nil
 }
@@ -372,8 +429,14 @@ type nativeIdentityRecord struct {
 	RuntimeSHA256        string `json:"runtime_sha256"`
 	ToolchainSHA256      string `json:"toolchain_sha256"`
 	ProducerRunID        string `json:"producer_run_id"`
+	ProducerRunAttempt   int    `json:"producer_run_attempt"`
 	ProducerCommit       string `json:"producer_commit"`
-	ProducerJob          string `json:"producer_job,omitempty"`
+	ProducerRepository   string `json:"producer_repository"`
+	ProducerWorkflowRef  string `json:"producer_workflow_ref"`
+	ProducerWorkflowPath string `json:"producer_workflow_path"`
+	ProducerRef          string `json:"producer_ref"`
+	ProducerEvent        string `json:"producer_event"`
+	ProducerJob          string `json:"producer_job"`
 	RequestedMacOSRunner string `json:"requested_macos_runner,omitempty"`
 }
 
@@ -397,8 +460,12 @@ func validateNativeIdentityRecord(record nativeIdentityRecord, target string) er
 			return fmt.Errorf("target %s native identity has invalid %s %q", target, field, value)
 		}
 	}
-	if record.ProducerRunID == "" || record.ProducerCommit == "" {
-		return fmt.Errorf("target %s native identity is missing its producer run/commit", target)
+	if record.ProducerRunID == "" || record.ProducerRunAttempt <= 0 || !hex40(record.ProducerCommit) {
+		return fmt.Errorf("target %s native identity is missing a valid producer run/attempt/commit", target)
+	}
+	if record.ProducerRepository == "" || record.ProducerWorkflowRef == "" || record.ProducerWorkflowPath == "" ||
+		record.ProducerRef == "" || record.ProducerEvent == "" || record.ProducerJob == "" {
+		return fmt.Errorf("target %s native identity is missing producer repository/workflow/ref/event/job", target)
 	}
 	return nil
 }
@@ -440,13 +507,20 @@ func loadNativeIdentityRecordAt(directory, ref, target string) (nativeIdentityRe
 // source and recipe must equal identities independently read from the checked-
 // out git tree, and the producer run id must equal the run we intentionally
 // downloaded from (or this run for fresh artifacts).
-func validateNativeIdentityEvidence(directory, expectedRunID string) error {
+func validateNativeIdentityEvidence(directory, expectedRunID, producerEvidencePath string) error {
 	expected, err := staticNativeIdentityAt(directory, "HEAD")
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(expectedRunID) == "" {
 		return fmt.Errorf("native identity evidence has no expected producer run id")
+	}
+	if strings.TrimSpace(producerEvidencePath) == "" {
+		return fmt.Errorf("native identity evidence has no externally fetched producer run/job evidence file")
+	}
+	evidence, err := loadNativeProducerEvidence(producerEvidencePath)
+	if err != nil {
+		return err
 	}
 	for _, target := range controlledPublishTargets {
 		record, err := readNativeIdentityRecord(filepath.Join(directory, filepath.FromSlash(nativeIdentityRecordPath(target))))
@@ -464,6 +538,9 @@ func validateNativeIdentityEvidence(directory, expectedRunID string) error {
 		}
 		if record.ProducerRunID != expectedRunID {
 			return fmt.Errorf("target %s native identity producer run %s does not match selected run %s", target, record.ProducerRunID, expectedRunID)
+		}
+		if err := validateProducerEvidence(record, target, expectedRunID, evidence); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -589,6 +666,12 @@ func writeNativeIdentityRecord(directory string, target Target, output, requeste
 	if err != nil {
 		return err
 	}
+	attempt, err := strconv.Atoi(os.Getenv("GITHUB_RUN_ATTEMPT"))
+	if err != nil || attempt <= 0 {
+		return fmt.Errorf("producer attempt %q is not a positive GitHub run attempt", os.Getenv("GITHUB_RUN_ATTEMPT"))
+	}
+	repository := os.Getenv("GITHUB_REPOSITORY")
+	workflowRef := os.Getenv("GITHUB_WORKFLOW_REF")
 	record := nativeIdentityRecord{
 		SchemaVersion:        nativeIdentitySchemaVersion,
 		Target:               targetName,
@@ -597,7 +680,13 @@ func writeNativeIdentityRecord(directory string, target Target, output, requeste
 		RuntimeSHA256:        observed.RuntimeSHA256,
 		ToolchainSHA256:      hex.EncodeToString(toolchainDigest[:]),
 		ProducerRunID:        os.Getenv("GITHUB_RUN_ID"),
+		ProducerRunAttempt:   attempt,
 		ProducerCommit:       strings.TrimSpace(string(commit)),
+		ProducerRepository:   repository,
+		ProducerWorkflowRef:  workflowRef,
+		ProducerWorkflowPath: workflowPathFromRef(repository, workflowRef),
+		ProducerRef:          os.Getenv("GITHUB_REF"),
+		ProducerEvent:        os.Getenv("GITHUB_EVENT_NAME"),
 		ProducerJob:          os.Getenv("GITHUB_JOB"),
 		RequestedMacOSRunner: requestedRunner,
 	}
@@ -639,6 +728,7 @@ var commandNativeIdentityClassify = &cobra.Command{
 			logFatalIdentity(err)
 		}
 		fmt.Printf("build_native=%t\n", decision.BuildNative)
+		fmt.Printf("go_changed=%t\n", decision.GoChanged)
 		fmt.Printf("native_reason=%s\n", decision.Reason)
 		fmt.Printf("native_source_digest=%s\n", decision.Identity.SourceSHA256)
 		fmt.Printf("native_recipe_digest=%s\n", decision.Identity.RecipeSHA256)

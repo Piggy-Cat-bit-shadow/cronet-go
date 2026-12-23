@@ -169,14 +169,35 @@ func setupPreviousRefRestoreFixture(t *testing.T) string {
 	}
 	writeTestFile(t, filepath.Join(directory, "all", "go.mod"), "module example/all\n")
 	writeTestFile(t, filepath.Join(directory, "include", "dummy.go"), "package include\n")
+	writeTestFile(t, filepath.Join(directory, "include", "cronet_c.h"), "// fixture retained header\n")
 	writeTestFile(t, filepath.Join(directory, "include_cgo.go"), "package cronet\n")
 	writeTestFile(t, filepath.Join(directory, "naive_conn.go"), "package cronet\n")
+	writeTestFile(t, filepath.Join(directory, "all", "android_arm64.go"), "package all\n")
+	repositoryRoot := filepath.Join("..", "..")
 	for _, nativeInput := range controlledNativeInputPaths {
 		if nativeInput == "naiveproxy" {
 			writeTestFile(t, filepath.Join(directory, "naiveproxy", "native-input-fixture.txt"), "native input fixture: "+nativeInput+"\n")
 			continue
 		}
-		writeTestFile(t, filepath.Join(directory, filepath.FromSlash(nativeInput)), "native input fixture: "+nativeInput+"\n")
+		contents, err := os.ReadFile(filepath.Join(repositoryRoot, filepath.FromSlash(nativeInput)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(directory, filepath.FromSlash(nativeInput)), string(contents))
+	}
+	builderEntries, err := os.ReadDir(filepath.Join(repositoryRoot, "cmd", "build-naive"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range builderEntries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		contents, err := os.ReadFile(filepath.Join(repositoryRoot, "cmd", "build-naive", entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(directory, "cmd", "build-naive", entry.Name()), string(contents))
 	}
 	workflow, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "naive-build.yml"))
 	if err != nil {
@@ -189,6 +210,9 @@ func setupPreviousRefRestoreFixture(t *testing.T) string {
 			writeTestFile(t, filepath.Join(directory, "lib", target, "libcronet.dll"), "go-old-generation-for-"+target)
 		}
 		writeTestFile(t, filepath.Join(directory, "lib", target, "go.mod"), "module example/lib/"+target+"\n")
+		if target != "windows_amd64" {
+			writeTestFile(t, filepath.Join(directory, "lib", target, "libcronet_cgo.go"), "// fixture generated cgo binding for "+target+"\n")
+		}
 	}
 	if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
 		t.Fatal(err)
@@ -227,6 +251,66 @@ func setupPreviousRefRestoreFixture(t *testing.T) string {
 	return directory
 }
 
+const (
+	fixtureProducerRunID      = "424242"
+	fixtureProducerRepo       = "Piggy-Cat-bit-shadow/cronet-go"
+	fixtureProducerRunAttempt = 1
+)
+
+func fixtureProducerJob(target string) string {
+	switch target {
+	case "android_amd64", "android_arm64":
+		return "android"
+	case "windows_amd64":
+		return "windows"
+	default:
+		return "darwin"
+	}
+}
+
+func writeNativeProducerEvidenceForFixture(t *testing.T, directory, runID, headSHA string, attempt int) string {
+	t.Helper()
+	evidence := nativeProducerEvidence{
+		Run: githubRunEvidence{
+			ID:         mustInt64Fixture(t, runID),
+			RunAttempt: attempt,
+			HeadSHA:    headSHA,
+			Path:       nativeIdentityWorkflow,
+			HeadBranch: "main",
+			Event:      "workflow_dispatch",
+		},
+	}
+	evidence.Run.Repository.FullName = fixtureProducerRepo
+	for _, target := range controlledPublishTargets {
+		evidence.Jobs.Jobs = append(evidence.Jobs.Jobs, githubJobEvidence{
+			ID:         int64(1000 + len(evidence.Jobs.Jobs)),
+			RunID:      evidence.Run.ID,
+			RunAttempt: attempt,
+			HeadSHA:    headSHA,
+			Name:       expectedProducerJobNames[target],
+			Status:     "completed",
+			Conclusion: "success",
+		})
+	}
+	evidence.Jobs.TotalCount = len(evidence.Jobs.Jobs)
+	raw, err := json.MarshalIndent(evidence, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "producer-evidence.json")
+	writeTestFile(t, path, string(append(raw, '\n')))
+	return path
+}
+
+func mustInt64Fixture(t *testing.T, value string) int64 {
+	t.Helper()
+	var parsed int64
+	if _, err := fmt.Sscan(value, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	return parsed
+}
+
 func writeNativeIdentityRecordsForFixture(t *testing.T, directory string, mutate func(target string, record *nativeIdentityRecord)) {
 	t.Helper()
 	identity, err := staticNativeIdentityAt(directory, "HEAD")
@@ -234,16 +318,23 @@ func writeNativeIdentityRecordsForFixture(t *testing.T, directory string, mutate
 		t.Fatal(err)
 	}
 	for _, target := range controlledPublishTargets {
+		workflowRef := fixtureProducerRepo + "/" + nativeIdentityWorkflow + "@refs/heads/main"
 		record := nativeIdentityRecord{
-			SchemaVersion:   nativeIdentitySchemaVersion,
-			Target:          target,
-			SourceSHA256:    identity.SourceSHA256,
-			RecipeSHA256:    identity.RecipeSHA256,
-			RuntimeSHA256:   strings.Repeat("11", 32),
-			ToolchainSHA256: strings.Repeat("22", 32),
-			ProducerRunID:   "fixture-run",
-			ProducerCommit:  strings.TrimSpace(runCommandOutput(directory, "git", "rev-parse", "HEAD")),
-			ProducerJob:     "fixture-build",
+			SchemaVersion:        nativeIdentitySchemaVersion,
+			Target:               target,
+			SourceSHA256:         identity.SourceSHA256,
+			RecipeSHA256:         identity.RecipeSHA256,
+			RuntimeSHA256:        strings.Repeat("11", 32),
+			ToolchainSHA256:      strings.Repeat("22", 32),
+			ProducerRunID:        fixtureProducerRunID,
+			ProducerRunAttempt:   fixtureProducerRunAttempt,
+			ProducerCommit:       strings.TrimSpace(runCommandOutput(directory, "git", "rev-parse", "HEAD")),
+			ProducerRepository:   fixtureProducerRepo,
+			ProducerWorkflowRef:  workflowRef,
+			ProducerWorkflowPath: nativeIdentityWorkflow,
+			ProducerRef:          "refs/heads/main",
+			ProducerEvent:        "workflow_dispatch",
+			ProducerJob:          fixtureProducerJob(target),
 		}
 		if mutate != nil {
 			mutate(target, &record)

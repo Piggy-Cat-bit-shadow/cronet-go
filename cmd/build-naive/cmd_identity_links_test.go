@@ -38,6 +38,9 @@ func TestNativeCandidateIdentityBindsCommitRecipeAndAllPayloads(t *testing.T) {
 	if identity.SchemaVersion != nativeLinkReportSchemaVersion || !hexDigest(identity.CandidateSHA256) {
 		t.Fatalf("invalid candidate identity: %+v", identity)
 	}
+	if !hexDigest(identity.RetainedTreeSHA256) {
+		t.Fatalf("candidate identity has no complete retained-tree digest: %+v", identity)
+	}
 	if len(identity.NativePayloads) != len(controlledPublishTargets) {
 		t.Fatalf("candidate identity carries %d native payloads, want %d", len(identity.NativePayloads), len(controlledPublishTargets))
 	}
@@ -60,6 +63,64 @@ func TestNativeCandidateIdentityBindsCommitRecipeAndAllPayloads(t *testing.T) {
 	}
 	if changed.CandidateSHA256 == identity.CandidateSHA256 {
 		t.Fatal("different candidate commit was accepted under the same identity")
+	}
+}
+
+func TestNativeCandidateIdentityCoversFullRetainedLinkTree(t *testing.T) {
+	for _, retainedPath := range []string{
+		"include/cronet_c.h",
+		"include_cgo.go",
+		"lib/android_arm64/go.mod",
+		"lib/android_arm64/libcronet_cgo.go",
+		"all/android_arm64.go",
+	} {
+		t.Run(retainedPath, func(t *testing.T) {
+			directory := setupPreviousRefRestoreFixture(t)
+			sourceRef := strings.TrimSpace(runCommandOutput(directory, "git", "rev-parse", "HEAD"))
+			base, err := nativeCandidateIdentityAt(directory, sourceRef, "go")
+			if err != nil {
+				t.Fatal(err)
+			}
+			worktree := filepath.Join(t.TempDir(), "go-mutation")
+			if err := runTestCommand(directory, "git", "worktree", "add", "--detach", worktree, "go"); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = runTestCommand(directory, "git", "worktree", "remove", "--force", worktree) })
+			path := filepath.Join(worktree, filepath.FromSlash(retainedPath))
+			previous, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, path, string(previous)+"\n// retained-tree mutation\n")
+			if err := runTestCommand(worktree, "git", "add", "-f", "-A"); err != nil {
+				t.Fatal(err)
+			}
+			if err := runTestCommand(worktree, "git", "commit", "-m", "mutate retained link input"); err != nil {
+				t.Fatal(err)
+			}
+			mutatedRef := strings.TrimSpace(runCommandOutput(worktree, "git", "rev-parse", "HEAD"))
+			mutated, err := nativeCandidateIdentityAt(directory, sourceRef, mutatedRef)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mutated.RetainedTreeSHA256 == base.RetainedTreeSHA256 {
+				t.Errorf("changing retained %s did not change retained tree identity", retainedPath)
+			}
+			if mutated.CandidateSHA256 == base.CandidateSHA256 {
+				t.Errorf("changing retained %s did not change candidate identity", retainedPath)
+			}
+			if mutated.SourceCommit != base.SourceCommit || mutated.SourceSHA256 != base.SourceSHA256 || mutated.RecipeSHA256 != base.RecipeSHA256 {
+				t.Errorf("retained-tree-only change unexpectedly changed root source/recipe identity")
+			}
+			if len(mutated.NativePayloads) != len(base.NativePayloads) {
+				t.Errorf("retained-tree-only change lost native payload identity entries")
+			}
+			for target, digest := range base.NativePayloads {
+				if mutated.NativePayloads[target] != digest {
+					t.Errorf("retained metadata/header-only change unexpectedly altered binary payload digest for %s", target)
+				}
+			}
+		})
 	}
 }
 

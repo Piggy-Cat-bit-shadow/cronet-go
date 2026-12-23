@@ -80,17 +80,19 @@ JiejieBox 的 `RELEASE-WINDOWS.md` §1 受控流程（`cronet_native.policy = co
 （`cmd/build-naive publish --go-only`）。普通发布路径仍要求五个 native payload 都真实变化，
 拒绝只改 metadata/版本常量的制品；`go_only` 是单独的、需证明的窄路径：
 
-- native 输入使用 `native-identity` 的唯一权威清单：`naiveproxy` gitlink、`cmd.go`、`cmd_build.go`、`cmd_download_toolchain.go`、`cmd_env.go`、`cmd_package.go`；另有 workflow 原生生产 job/top-level env 的 recipe digest。源码、recipe 必须与上一 published `go` 树相同；
-- 生产 job 把实际观察到的 runner/Go/ninja/ccache/sccache/SDK 环境写入缓存输出内的 toolchain 记录，记录真实 Chromium clang/gn 版本并绑定到每个 artifact 的 `lib/<target>/native-input-identity.json`。该记录还绑定 producer run/commit；缺记录、未知 schema、来源/recipe/runtime/toolchain 不一致都拒绝复用，不能用自报字段代替 git tree 和实际观察；
+- native 输入使用 `native-identity` 的唯一权威清单：`naiveproxy` gitlink、build-naive 实际编译的全部非测试 Go 文件、根 `go.mod`/`go.sum`（构建器依赖）；workflow recipe 覆盖整个 preamble（事件、dispatch input schema/defaults、top env 等）、生成矩阵的 `plan` job 和五个 producer job。源码、recipe 必须与上一 published `go` 树相同；矩阵或构建器依赖变化会失效缓存并拒绝错误复用；
+- 生产 job 把实际观察到的 runner/Go/ninja/ccache/sccache/SDK 环境写入缓存输出内的 toolchain 记录，记录真实 Chromium clang/gn 版本并绑定到每个 artifact 的 `lib/<target>/native-input-identity.json`。记录同时包含 repository、run id/attempt、producer commit、workflow ref/path、ref/event/job；publish 前由只读 GitHub API 拉取选中 run 的该 attempt 与 jobs，校验五份记录及对应目标 job `completed/success`，不能仅凭 artifact 自报字段；缺记录、未知 schema、来源/recipe/runtime/toolchain 不一致都拒绝复用；
 - 五个受控 artifact 的 native payload 必须与上一 `go` 树的对应字节完全相同；发布前按 manifest 的 SHA-256/大小逐个核对，manifest 仍由当前 `main` 的已下载 artifact 验证；
 - `go` 树的 `lib`、`include`、`include_cgo.go`、`all` 全部沿用上一发布树；不覆盖重新打包产生的 metadata，不修改任何 lib 模块的 `go.mod` 或其已有版本；
 - 只生成新的 root module（及引用新 root、沿用旧 lib 版本的 `all` 模块）版本。任何 native 输入或 payload 变化、任何 lib/include 变更都会拒绝该模式，应走普通发布/重建。
-- `publish=true,go_only=true` 也先运行同一候选的五个真实 Go link/ABI 检查（Android arm64/amd64、Windows purego、Darwin arm64、iOS arm64），每个目标成功后才生成 `candidate_sha256` 回执；只有独立的最终 writer job 校对五份回执与同一候选完全一致后才允许更新 `go`。缺少任一目标/任一失败/旧候选回执均在写入任何 ref 前拒绝。
+- `publish=true,go_only=true` 也先运行同一候选的五个真实 Go link/ABI 检查（Android arm64/amd64、Windows purego、Darwin arm64、iOS arm64），每个目标成功后才生成 `candidate_sha256` 回执；该候选摘要绑定完整当前源码提交、source/recipe digest 及上一 `go` 保留的整个 `lib/include/include_cgo.go/all` 树（headers、生成 binding、模块元数据），不再只取二进制哈希。只有独立的最终 writer job 校对五份回执与同一候选完全一致后才允许更新 `go`。缺少任一目标/任一失败/旧候选回执均在写入任何 ref 前拒绝。
 
 非发布验证用显式 `validate_only=true`：必须同时有 `go_only=true`、`publish=false`、`profile=jiejiebox` 和
 非空 `reuse_run_id`。它走同一 preflight、候选回执和五个 Go link 检查，但不运行最终 writer，不提交、打 tag 或 push；不要用它替代真实发布授权。
 自动 push/PR 只有在权威 native source 或 producer recipe digest 变化时才运行native jobs（dispatch 仍按显式要求），
-`cancel-in-progress: false`，手工 publish 仍只能由 jiejiebox dispatch 触发。新身份机制只接受带有上述 provenance record 的
+`cancel-in-progress: false`，手工 publish 仍只能由 jiejiebox dispatch 触发。native 未变但 Go 文件或 Go module 文件变化的普通
+push/PR 运行轻量 `go-only-check`：purego compile-only 全部包/测试、builder/workflow tests 与不需 native engine 的 Go contract tests；
+不下载、不编译 libcronet。新身份机制只接受带有上述 provenance record 的
 新产物；历史上没有该记录的 artifact 失败关闭，不应伪造成已验证。第一次启用新 producer 需要一次新的原生 generation；
 之后同身份的 go-only 才能复用其记录。本次改动不改 JiejieBox 当前 86ab pin。
 

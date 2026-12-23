@@ -27,6 +27,7 @@ var (
 	publishCandidateDir            string
 	publishCandidateIdentityOutput string
 	publishLinkReportDir           string
+	publishProducerEvidence        string
 )
 
 // controlledPublishTargets is the only publish set this repository may relabel.
@@ -100,6 +101,7 @@ func init() {
 	commandPublish.Flags().StringVar(&publishCandidateDir, "candidate-dir", "", "Optional new directory for a validate-only candidate worktree (kept for Go link checks)")
 	commandPublish.Flags().StringVar(&publishCandidateIdentityOutput, "candidate-identity-output", "", "Optional validate-only JSON receipt binding candidate source/recipe/payloads for link reports")
 	commandPublish.Flags().StringVar(&publishLinkReportDir, "link-report-dir", "", "Directory of five successful link reports required before a real go-only publish writes any ref")
+	commandPublish.Flags().StringVar(&publishProducerEvidence, "producer-evidence", "", "JSON file containing the selected producer run and jobs fetched independently from GitHub Actions")
 	mainCommand.AddCommand(commandPublish)
 }
 
@@ -134,7 +136,7 @@ func publish() {
 	if err := validateControlledArtifactManifest(manifestPath, projectRoot, mainCommit); err != nil {
 		log.Fatalf("refusing publish: invalid artifact manifest: %v", err)
 	}
-	if err := validateNativeIdentityEvidence(projectRoot, os.Getenv("NATIVE_IDENTITY_RUN_ID")); err != nil {
+	if err := validateNativeIdentityEvidence(projectRoot, os.Getenv("NATIVE_IDENTITY_RUN_ID"), publishProducerEvidence); err != nil {
 		log.Fatalf("refusing publish: invalid native identity evidence: %v", err)
 	}
 	// Empty --targets is rejected above. Every successful path is a controlled

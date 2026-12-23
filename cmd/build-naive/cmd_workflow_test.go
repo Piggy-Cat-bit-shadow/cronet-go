@@ -33,6 +33,7 @@ func TestNativeWorkflowGatesOnCompleteIdentityAndDoesNotCancel(t *testing.T) {
 		"cancel-in-progress: false",
 		"fetch-depth: 0",
 		"build_native: ${{ steps.native_identity.outputs.build_native }}",
+		"go_changed: ${{ steps.native_identity.outputs.go_changed }}",
 		"native_source_digest: ${{ steps.native_identity.outputs.native_source_digest }}",
 		"native_recipe_digest: ${{ steps.native_identity.outputs.native_recipe_digest }}",
 		"go run ./cmd/build-naive native-identity classify",
@@ -69,6 +70,20 @@ func TestNativeWorkflowGatesOnCompleteIdentityAndDoesNotCancel(t *testing.T) {
 	if got := strings.Count(workflow, "key: naive-build-${{ needs.plan.outputs.native_source_digest }}-${{ needs.plan.outputs.native_recipe_digest }}-${{ steps.native_runtime.outputs.runtime_digest }}"); got != 5 {
 		t.Errorf("native build cache keys using the authoritative identity = %d, want 5", got)
 	}
+	lightweight := workflowJobText(t, workflow, "go-only-check")
+	for _, required := range []string{
+		"needs: plan",
+		"github.event_name != 'workflow_dispatch'",
+		"needs.plan.outputs.build_native != 'true'",
+		"needs.plan.outputs.go_changed == 'true'",
+		"CGO_ENABLED=0 go test -tags with_purego -run '^$' ./...",
+		"go test -count=1 ./cmd/build-naive",
+		"TestWriterGeometryFitsTheCeiling",
+	} {
+		if !strings.Contains(lightweight, required) {
+			t.Errorf("go-only lightweight validation job is missing %q", required)
+		}
+	}
 }
 
 func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
@@ -87,6 +102,8 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 		"if: inputs.publish",
 		"if: inputs.publish || inputs.validate_only",
 		"NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id || github.run_id }}",
+		"--producer-evidence \"${RUNNER_TEMP}/e07-producer-evidence.json\"",
+		"scripts/ci/fetch-producer-evidence.sh",
 		"extra+=(--go-only --validate-only --candidate-dir \"${RUNNER_TEMP}/e07-candidate\")",
 		"extra+=(--candidate-identity-output \"${RUNNER_TEMP}/e07-candidate-identity.json\")",
 		"Upload the validated artifact manifest for cross-platform checks",
@@ -109,12 +126,14 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 		"inputs.go_only",
 		"needs.publish.result == 'success'",
 		"--go-only --validate-only --candidate-dir \"${RUNNER_TEMP}/e07-candidate\"",
+		"--producer-evidence \"${RUNNER_TEMP}/e07-producer-evidence.json\"",
 		"NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id }}",
 		"check-native-link.sh darwin_arm64 darwin arm64 test",
 		"check-native-link.sh ios_arm64 ios arm64 ios-c-archive",
 		"--candidate-identity-output",
 		"NATIVE_LINK_REPORT_DIR",
 		"Upload go-only Apple link reports",
+		"Fetch selected producer run and completed jobs (read-only API)",
 	} {
 		if !strings.Contains(apple, required) {
 			t.Errorf("Apple validate-only job is missing %q", required)
@@ -130,6 +149,7 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 		"pattern: e07-link-reports-*",
 		"merge-multiple: true",
 		"--go-only --link-report-dir \"${GITHUB_WORKSPACE}/link-reports\"",
+		"--producer-evidence \"${RUNNER_TEMP}/e07-producer-evidence.json\"",
 	} {
 		if !strings.Contains(writer, required) {
 			t.Errorf("go-only final writer is missing mandatory gate %q", required)
@@ -171,6 +191,28 @@ func TestNativeLinkScriptRequiresCandidateAndNeverRunsNativeTools(t *testing.T) 
 	for _, forbidden := range []string{"get-clang.sh", "ninja -C", "gn gen"} {
 		if strings.Contains(text, forbidden) {
 			t.Errorf("Go link helper must not invoke native build command %q", forbidden)
+		}
+	}
+}
+
+func TestProducerEvidenceFetchScriptIsReadOnlyEvidence(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "scripts", "ci", "fetch-producer-evidence.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, required := range []string{
+		`gh api "repos/${repo}/actions/runs/${run_id}"`,
+		`/actions/runs/${run_id}/attempts/${attempt}/jobs?per_page=100`,
+		`"run_attempt"`, `"head_sha"`, `"path"`, `"name"`, `"status"`, `"conclusion"`,
+	} {
+		if !strings.Contains(text, required) {
+			t.Errorf("producer evidence helper missing %q", required)
+		}
+	}
+	for _, forbidden := range []string{"git push", "-X POST", "-X PATCH", "-X DELETE"} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("producer evidence helper must be read-only, found %q", forbidden)
 		}
 	}
 }

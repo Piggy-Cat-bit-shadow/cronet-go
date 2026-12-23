@@ -23,16 +23,27 @@ func commitNativeIdentityFixtureFile(t *testing.T, directory, relative, contents
 }
 
 func TestNativeSourceInventoryIsCompleteAndSpecific(t *testing.T) {
+	directory := setupPreviousRefRestoreFixture(t)
 	required := []string{
 		"naiveproxy",
+		"go.mod",
+		"go.sum",
 		"cmd/build-naive/cmd.go",
 		"cmd/build-naive/cmd_build.go",
 		"cmd/build-naive/cmd_env.go",
 		"cmd/build-naive/cmd_package.go",
 		"cmd/build-naive/cmd_download_toolchain.go",
+		"cmd/build-naive/cmd_publish.go",
+		"cmd/build-naive/cmd_identity.go",
+		"cmd/build-naive/cmd_identity_evidence.go",
+		"cmd/build-naive/cmd_identity_links.go",
+	}
+	paths, err := nativeSourcePathsAt(directory, "HEAD")
+	if err != nil {
+		t.Fatal(err)
 	}
 	seen := make(map[string]bool)
-	for _, path := range nativeSourcePaths {
+	for _, path := range paths {
 		if seen[path] {
 			t.Fatalf("duplicate native source input %q", path)
 		}
@@ -43,9 +54,9 @@ func TestNativeSourceInventoryIsCompleteAndSpecific(t *testing.T) {
 			t.Errorf("authoritative native source inventory is missing %q", path)
 		}
 	}
-	for _, excluded := range []string{"cmd/build-naive/cmd_publish.go", "cmd/build-naive/cmd_identity.go"} {
-		if seen[excluded] {
-			t.Errorf("publication/identity code %q must not invalidate native builds", excluded)
+	for path := range seen {
+		if strings.HasSuffix(path, "_test.go") {
+			t.Errorf("test-only file %q must not be part of the builder identity", path)
 		}
 	}
 }
@@ -65,6 +76,7 @@ func TestNativeRecipeDigestInvalidatesProducerButNotPublisher(t *testing.T) {
 	producerChanges := [][2]string{
 		{"sudo apt install -y ninja-build ccache", "sudo apt install -y ninja-build ccache zstd"},
 		{"actions/checkout@v4", "actions/checkout@v5"},
+		{`echo 'windows={"arch":["amd64","arm64"]}' >> "$GITHUB_OUTPUT"`, `echo 'windows={"arch":["amd64"]}' >> "$GITHUB_OUTPUT"`},
 	}
 	for _, change := range producerChanges {
 		if !strings.Contains(string(workflow), change[0]) {
@@ -103,20 +115,45 @@ func TestNativeClassificationUsesCompleteIdentityAndFailsClosed(t *testing.T) {
 		base       string
 		wantBuild  bool
 		wantReason string
+		wantGo     bool
 	}{
 		{name: "unchanged push", event: "push", wantBuild: false, wantReason: "native-inputs-unchanged"},
 		{name: "go source only", event: "push", mutate: func(t *testing.T, d string) {
 			commitGoOnlyTestChange(t, d, "naive_conn.go", "go-only\n")
-		}, wantBuild: false, wantReason: "native-inputs-unchanged"},
+		}, wantBuild: false, wantReason: "native-inputs-unchanged", wantGo: true},
 		{name: "cmd env only", event: "push", mutate: func(t *testing.T, d string) {
 			commitGoOnlyTestChange(t, d, "cmd/build-naive/cmd_env.go", "sysroot change\n")
-		}, wantBuild: true, wantReason: "native-source-changed"},
+		}, wantBuild: true, wantReason: "native-source-changed", wantGo: true},
 		{name: "cmd package only", event: "pull_request", mutate: func(t *testing.T, d string) {
 			commitGoOnlyTestChange(t, d, "cmd/build-naive/cmd_package.go", "header generation change\n")
-		}, wantBuild: true, wantReason: "native-source-changed"},
+		}, wantBuild: true, wantReason: "native-source-changed", wantGo: true},
 		{name: "real native source change", event: "push", mutate: func(t *testing.T, d string) {
 			commitGoOnlyTestChange(t, d, "naiveproxy", "native patch change\n")
 		}, wantBuild: true, wantReason: "native-source-changed"},
+		{name: "builder Go module change", event: "push", mutate: func(t *testing.T, d string) {
+			commitGoOnlyTestChange(t, d, "go.mod", "// builder dependency update\n")
+		}, wantBuild: true, wantReason: "native-source-changed", wantGo: true},
+		{name: "builder go.sum change", event: "push", mutate: func(t *testing.T, d string) {
+			commitGoOnlyTestChange(t, d, "go.sum", "// builder checksum update\n")
+		}, wantBuild: true, wantReason: "native-source-changed", wantGo: true},
+		{name: "new go workspace input", event: "push", mutate: func(t *testing.T, d string) {
+			commitNativeIdentityFixtureFile(t, d, "go.work", "go 1.25.0\nuse .\n")
+		}, wantBuild: true, wantReason: "native-source-changed", wantGo: true},
+		{name: "new builder implementation file", event: "push", mutate: func(t *testing.T, d string) {
+			commitNativeIdentityFixtureFile(t, d, "cmd/build-naive/future_builder.go", "package main\n\nvar futureBuilderInput = 1\n")
+		}, wantBuild: true, wantReason: "native-source-changed", wantGo: true},
+		{name: "plan matrix change", event: "push", mutate: func(t *testing.T, d string) {
+			path := filepath.Join(d, filepath.FromSlash(nativeIdentityWorkflow))
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			change := strings.Replace(string(raw), `echo 'windows={"arch":["amd64","arm64"]}' >> "$GITHUB_OUTPUT"`, `echo 'windows={"arch":["amd64"]}' >> "$GITHUB_OUTPUT"`, 1)
+			if change == string(raw) {
+				t.Fatal("workflow fixture has no plan matrix control")
+			}
+			commitNativeIdentityFixtureFile(t, d, nativeIdentityWorkflow, change)
+		}, wantBuild: true, wantReason: "native-recipe-changed"},
 		{name: "producer recipe change", event: "push", mutate: func(t *testing.T, d string) {
 			path := filepath.Join(d, filepath.FromSlash(nativeIdentityWorkflow))
 			raw, err := os.ReadFile(path)
@@ -132,9 +169,9 @@ func TestNativeClassificationUsesCompleteIdentityAndFailsClosed(t *testing.T) {
 		{name: "publish only workflow change", event: "push", mutate: func(t *testing.T, d string) {
 			commitGoOnlyTestChange(t, d, nativeIdentityWorkflow, "# publication-only trailing comment\n")
 		}, wantBuild: false, wantReason: "native-inputs-unchanged"},
-		{name: "unknown base", event: "push", base: strings.Repeat("a", 40), wantBuild: true, wantReason: "unknown-base"},
-		{name: "zero base", event: "pull_request", base: strings.Repeat("0", 40), wantBuild: true, wantReason: "unknown-base"},
-		{name: "manual dispatch", event: "workflow_dispatch", wantBuild: true, wantReason: "manual-dispatch"},
+		{name: "unknown base", event: "push", base: strings.Repeat("a", 40), wantBuild: true, wantReason: "unknown-base", wantGo: true},
+		{name: "zero base", event: "pull_request", base: strings.Repeat("0", 40), wantBuild: true, wantReason: "unknown-base", wantGo: true},
+		{name: "manual dispatch", event: "workflow_dispatch", wantBuild: true, wantReason: "manual-dispatch", wantGo: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -150,8 +187,8 @@ func TestNativeClassificationUsesCompleteIdentityAndFailsClosed(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if decision.BuildNative != tc.wantBuild || decision.Reason != tc.wantReason {
-				t.Fatalf("classification = build=%t reason=%s, want build=%t reason=%s", decision.BuildNative, decision.Reason, tc.wantBuild, tc.wantReason)
+			if decision.BuildNative != tc.wantBuild || decision.Reason != tc.wantReason || decision.GoChanged != tc.wantGo {
+				t.Fatalf("classification = build=%t go=%t reason=%s, want build=%t go=%t reason=%s", decision.BuildNative, decision.GoChanged, decision.Reason, tc.wantBuild, tc.wantGo, tc.wantReason)
 			}
 		})
 	}
@@ -215,8 +252,13 @@ func TestRecordUsesObservedToolchainRuntimeNotCallerSuppliedLabel(t *testing.T) 
 		t.Fatal(err)
 	}
 	writeTestFile(t, toolchainPath, string(raw))
-	t.Setenv("GITHUB_RUN_ID", "fixture-run")
+	t.Setenv("GITHUB_RUN_ID", fixtureProducerRunID)
+	t.Setenv("GITHUB_RUN_ATTEMPT", "1")
 	t.Setenv("GITHUB_JOB", "android")
+	t.Setenv("GITHUB_REPOSITORY", fixtureProducerRepo)
+	t.Setenv("GITHUB_WORKFLOW_REF", fixtureProducerRepo+"/"+nativeIdentityWorkflow+"@refs/heads/main")
+	t.Setenv("GITHUB_REF", "refs/heads/main")
+	t.Setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
 	output := filepath.Join(directory, filepath.FromSlash(nativeIdentityRecordPath("android_arm64")))
 	if err := writeNativeIdentityRecord(directory, target, output, ""); err != nil {
 		t.Fatal(err)
@@ -227,6 +269,11 @@ func TestRecordUsesObservedToolchainRuntimeNotCallerSuppliedLabel(t *testing.T) 
 	}
 	if record.RuntimeSHA256 != observedRuntime {
 		t.Fatalf("recorded runtime = %s, want observed toolchain runtime %s", record.RuntimeSHA256, observedRuntime)
+	}
+	if record.ProducerRunAttempt != fixtureProducerRunAttempt || record.ProducerRepository != fixtureProducerRepo ||
+		record.ProducerWorkflowPath != nativeIdentityWorkflow || record.ProducerEvent != "workflow_dispatch" ||
+		record.ProducerRef != "refs/heads/main" || record.ProducerJob != "android" {
+		t.Fatalf("record did not capture complete producer identity: %+v", record)
 	}
 	if err := os.Remove(toolchainPath); err != nil {
 		t.Fatal(err)
@@ -245,7 +292,8 @@ func TestNativeIdentityRecordRejectsForgeryAndUnknowns(t *testing.T) {
 	if err := validateNativeIdentityRecord(record, "darwin_arm64"); err != nil {
 		t.Fatalf("fixture record must be valid: %v", err)
 	}
-	if err := validateNativeIdentityEvidence(directory, "fixture-run"); err != nil {
+	evidencePath := writeNativeProducerEvidenceForFixture(t, directory, fixtureProducerRunID, record.ProducerCommit, fixtureProducerRunAttempt)
+	if err := validateNativeIdentityEvidence(directory, fixtureProducerRunID, evidencePath); err != nil {
 		t.Fatalf("complete fixture identity must validate: %v", err)
 	}
 	if err := validateGoOnlyNativeIdentityEvidence(directory, "go"); err != nil {
@@ -261,6 +309,9 @@ func TestNativeIdentityRecordRejectsForgeryAndUnknowns(t *testing.T) {
 		{name: "missing runtime", mutate: func(r *nativeIdentityRecord) { r.RuntimeSHA256 = "" }, want: "runtime_sha256"},
 		{name: "invalid toolchain digest", mutate: func(r *nativeIdentityRecord) { r.ToolchainSHA256 = "not-a-digest" }, want: "toolchain_sha256"},
 		{name: "missing producer", mutate: func(r *nativeIdentityRecord) { r.ProducerRunID = "" }, want: "producer run"},
+		{name: "missing producer attempt", mutate: func(r *nativeIdentityRecord) { r.ProducerRunAttempt = 0 }, want: "attempt"},
+		{name: "missing producer repository", mutate: func(r *nativeIdentityRecord) { r.ProducerRepository = "" }, want: "repository"},
+		{name: "missing producer workflow", mutate: func(r *nativeIdentityRecord) { r.ProducerWorkflowPath = "" }, want: "workflow"},
 		{name: "wrong schema", mutate: func(r *nativeIdentityRecord) { r.SchemaVersion = 2 }, want: "schema_version"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -273,28 +324,33 @@ func TestNativeIdentityRecordRejectsForgeryAndUnknowns(t *testing.T) {
 	}
 
 	// A record from another run cannot be presented as evidence for the selected seed.
-	if err := validateNativeIdentityEvidence(directory, "another-run"); err == nil || !strings.Contains(err.Error(), "producer run") {
+	if err := validateNativeIdentityEvidence(directory, "another-run", evidencePath); err == nil || !strings.Contains(err.Error(), "producer run") {
 		t.Fatalf("wrong producer run must be rejected, got %v", err)
 	}
 	path := filepath.Join(directory, filepath.FromSlash(nativeIdentityRecordPath("android_arm64")))
 	bad := record
 	bad.Target = "android_arm64"
-	bad.ProducerRunID = "fixture-run"
+	bad.ProducerRunID = fixtureProducerRunID
 	bad.SourceSHA256 = strings.Repeat("33", 32)
 	raw, err := json.MarshalIndent(bad, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
 	writeTestFile(t, path, string(append(raw, '\n')))
-	if err := validateNativeIdentityEvidence(directory, "fixture-run"); err == nil || !strings.Contains(err.Error(), "source identity") {
+	if err := validateNativeIdentityEvidence(directory, fixtureProducerRunID, evidencePath); err == nil || !strings.Contains(err.Error(), "source identity") {
 		t.Fatalf("self-asserted source identity must be compared with the git tree, got %v", err)
 	}
 
 	missing := setupPreviousRefRestoreFixture(t)
+	missingRecord, err := readNativeIdentityRecord(filepath.Join(missing, filepath.FromSlash(nativeIdentityRecordPath("android_amd64"))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingEvidence := writeNativeProducerEvidenceForFixture(t, missing, fixtureProducerRunID, missingRecord.ProducerCommit, fixtureProducerRunAttempt)
 	if err := os.Remove(filepath.Join(missing, filepath.FromSlash(nativeIdentityRecordPath("windows_amd64")))); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateNativeIdentityEvidence(missing, "fixture-run"); err == nil || !strings.Contains(err.Error(), "windows_amd64") {
+	if err := validateNativeIdentityEvidence(missing, fixtureProducerRunID, missingEvidence); err == nil || !strings.Contains(err.Error(), "windows_amd64") {
 		t.Fatalf("missing target identity must fail closed, got %v", err)
 	}
 }

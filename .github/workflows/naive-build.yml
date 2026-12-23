@@ -67,6 +67,7 @@ jobs:
       profile: ${{ steps.plan.outputs.profile }}
       reuse: ${{ steps.plan.outputs.reuse }}
       build_native: ${{ steps.native_identity.outputs.build_native }}
+      go_changed: ${{ steps.native_identity.outputs.go_changed }}
       native_source_digest: ${{ steps.native_identity.outputs.native_source_digest }}
       native_recipe_digest: ${{ steps.native_identity.outputs.native_recipe_digest }}
       linux: ${{ steps.plan.outputs.linux }}
@@ -149,6 +150,32 @@ jobs:
             echo 'android={"include":[{"arch":"arm64","cc":"aarch64-linux-android23-clang"}]}' >> "$GITHUB_OUTPUT"
             echo 'darwin={"include":[{"target":"darwin/arm64","name":"darwin-arm64"},{"target":"ios/arm64","name":"ios-arm64"}]}' >> "$GITHUB_OUTPUT"
           fi
+  go-only-check:
+    # Go-only push/PR: native artifacts are unchanged, but Go compile and cheap
+    # non-engine checks must not disappear with the native matrix. This job
+    # never downloads or builds libcronet and never invokes get-clang/GN/ninja.
+    needs: plan
+    if: |
+      always() && !cancelled() && needs.plan.result == 'success'
+      && github.event_name != 'workflow_dispatch'
+      && needs.plan.outputs.build_native != 'true'
+      && needs.plan.outputs.go_changed == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ^1.25
+      - name: Compile all Go packages and tests against the purego API
+        run: CGO_ENABLED=0 go test -tags with_purego -run '^$' ./...
+      - name: Run builder guard and workflow tests
+        run: go test -count=1 ./cmd/build-naive
+      - name: Run native-independent Go contract tests
+        run: |
+          CGO_ENABLED=0 go test -count=1 -tags with_purego \
+            -run 'TestWriterGeometryFitsTheCeiling|TestThatWriterMTUSizedPayloadAlwaysFits|TestEveryDeclaredInvariantHolds|TestChunkingCasesMatchTheReferenceSegmentation' .
+
   linux:
     # The glibc family. The daily profile builds only amd64 - the Linux target the product ships;
     # musl and the other architectures stay behind profile=full.
@@ -1200,6 +1227,12 @@ jobs:
             git push origin "${previous}:refs/tags/${tag}"
           fi
 
+      - name: Fetch selected producer run and completed jobs (read-only API)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCER_RUN_ID: ${{ inputs.reuse_run_id || github.run_id }}
+        run: bash scripts/ci/fetch-producer-evidence.sh "${PRODUCER_RUN_ID}" "${RUNNER_TEMP}/e07-producer-evidence.json"
+
       - name: Publish
         if: inputs.publish || inputs.validate_only
         env:
@@ -1214,6 +1247,7 @@ jobs:
           extra+=(--targets "android_arm64,android_amd64,windows_amd64,darwin_arm64,ios_arm64")
           extra+=(--previous-ref "origin/${TARGET_BRANCH}")
           extra+=(--artifact-manifest cronet-artifacts-manifest.json)
+          extra+=(--producer-evidence "${RUNNER_TEMP}/e07-producer-evidence.json")
           if [ "${{ inputs.go_only || 'false' }}" = "true" ]; then
             # go_only is ALWAYS preflight here. Only publish-go-only may write,
             # after both platform link jobs have produced successful receipts.
@@ -1347,6 +1381,11 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin "${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+      - name: Fetch selected producer run and completed jobs (read-only API)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCER_RUN_ID: ${{ inputs.reuse_run_id || github.run_id }}
+        run: bash scripts/ci/fetch-producer-evidence.sh "${PRODUCER_RUN_ID}" "${RUNNER_TEMP}/e07-producer-evidence.json"
       - name: Validate and materialize the go-only candidate
         env:
           NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id }}
@@ -1356,6 +1395,7 @@ jobs:
             --targets "android_arm64,android_amd64,windows_amd64,darwin_arm64,ios_arm64" \
             --previous-ref "origin/${TARGET_BRANCH}" \
             --artifact-manifest cronet-artifacts-manifest.json \
+            --producer-evidence "${RUNNER_TEMP}/e07-producer-evidence.json" \
             --go-only --validate-only --candidate-dir "${RUNNER_TEMP}/e07-candidate" \
             --candidate-identity-output "${RUNNER_TEMP}/e07-candidate-identity.json"
       - name: Check candidate Go link/ABI for Darwin arm64 and iOS arm64
@@ -1446,6 +1486,11 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin "${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+      - name: Fetch selected producer run and completed jobs (read-only API)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCER_RUN_ID: ${{ inputs.reuse_run_id }}
+        run: bash scripts/ci/fetch-producer-evidence.sh "${PRODUCER_RUN_ID}" "${RUNNER_TEMP}/e07-producer-evidence.json"
       - name: Publish go-only only after all link/ABI receipts succeed
         env:
           NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id }}
@@ -1455,6 +1500,7 @@ jobs:
             --targets "android_arm64,android_amd64,windows_amd64,darwin_arm64,ios_arm64" \
             --previous-ref "origin/${TARGET_BRANCH}" \
             --artifact-manifest cronet-artifacts-manifest.json \
+            --producer-evidence "${RUNNER_TEMP}/e07-producer-evidence.json" \
             --go-only --link-report-dir "${GITHUB_WORKSPACE}/link-reports"
       - name: Record the published revision
         id: published

@@ -15,12 +15,13 @@ const nativeLinkReportSchemaVersion = 1
 const nativeCandidateIdentityFileName = "candidate-identity.json"
 
 type nativeCandidateIdentity struct {
-	SchemaVersion   int               `json:"schema_version"`
-	SourceCommit    string            `json:"source_commit"`
-	SourceSHA256    string            `json:"source_sha256"`
-	RecipeSHA256    string            `json:"recipe_sha256"`
-	NativePayloads  map[string]string `json:"native_payloads"`
-	CandidateSHA256 string            `json:"candidate_sha256"`
+	SchemaVersion      int               `json:"schema_version"`
+	SourceCommit       string            `json:"source_commit"`
+	SourceSHA256       string            `json:"source_sha256"`
+	RecipeSHA256       string            `json:"recipe_sha256"`
+	RetainedTreeSHA256 string            `json:"retained_tree_sha256"`
+	NativePayloads     map[string]string `json:"native_payloads"`
+	CandidateSHA256    string            `json:"candidate_sha256"`
 }
 
 // nativeCandidateIdentity pins both the candidate root/workflow and the exact
@@ -43,6 +44,12 @@ func nativeCandidateIdentityAt(directory, sourceRef, previousRef string) (native
 		RecipeSHA256:   source.RecipeSHA256,
 		NativePayloads: make(map[string]string, len(controlledPublishTargets)),
 	}
+	retained, err := gitNativeIdentityOutput(directory, "ls-tree", "-r", "-z", previousRef, "--", "lib", "include", "include_cgo.go", "all")
+	if err != nil {
+		return nativeCandidateIdentity{}, fmt.Errorf("read retained link tree at %s: %w", previousRef, err)
+	}
+	retainedDigest := sha256.Sum256(retained)
+	identity.RetainedTreeSHA256 = hex.EncodeToString(retainedDigest[:])
 	for _, target := range controlledPublishTargets {
 		payload, err := gitBlobAtRef(directory, previousRef, controlledNativeFiles[target])
 		if err != nil {
