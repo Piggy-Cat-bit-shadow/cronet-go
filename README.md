@@ -81,7 +81,7 @@ JiejieBox 的 `RELEASE-WINDOWS.md` §1 受控流程（`cronet_native.policy = co
 拒绝只改 metadata/版本常量的制品；`go_only` 是单独的、需证明的窄路径：
 
 - native 输入使用 `native-identity` 的唯一权威清单：`naiveproxy` gitlink、build-naive 实际编译的全部非测试 Go 文件、根 `go.mod`/`go.sum`（构建器依赖）；workflow recipe 覆盖整个 preamble（事件、dispatch input schema/defaults、top env 等）、生成矩阵的 `plan` job 和五个 producer job。源码、recipe 必须与上一 published `go` 树相同；矩阵或构建器依赖变化会失效缓存并拒绝错误复用；
-- 生产 job 把实际观察到的 runner/Go/ninja/ccache/sccache/SDK 环境写入缓存输出内的 toolchain 记录，记录真实 Chromium clang/gn 版本并绑定到每个 artifact 的 `lib/<target>/native-input-identity.json`。记录同时包含 repository、run id/attempt、producer commit、workflow ref/path、ref/event/job；publish 前由只读 GitHub API 拉取选中 run 的该 attempt 与 jobs，校验五份记录及对应目标 job `completed/success`，不能仅凭 artifact 自报字段；缺记录、未知 schema、来源/recipe/runtime/toolchain 不一致都拒绝复用；
+- 生产 job 把实际观察到的 runner/Go/ninja/ccache/sccache/SDK 环境和真实 Chromium clang/gn 版本写入缓存输出内的 toolchain 记录，并把**完整观察值（含版本文本）嵌入**每个 artifact 的 `lib/<target>/native-input-identity.json`；publisher 从这些明文值重算 runtime/toolchain 摘要，缺失或篡改拒绝，不是只信摘要。记录还包含 repository、run id/attempt、producer commit、workflow ref/path、head branch、ref/event/job；publish 前由只读 GitHub API 拉取选中 run 的该 attempt、workflow 元数据、分页完整 jobs（含 steps/status/conclusion）。当前 run 的工件允许 run 仍为 `in_progress`（不形成要求自身 workflow 已完成的循环）；历史 `reuse_run_id` 必须整个 run `completed/success`，并校验五目标对应 job 成功完成；
 - 五个受控 artifact 的 native payload 必须与上一 `go` 树的对应字节完全相同；发布前按 manifest 的 SHA-256/大小逐个核对，manifest 仍由当前 `main` 的已下载 artifact 验证；
 - `go` 树的 `lib`、`include`、`include_cgo.go`、`all` 全部沿用上一发布树；不覆盖重新打包产生的 metadata，不修改任何 lib 模块的 `go.mod` 或其已有版本；
 - 只生成新的 root module（及引用新 root、沿用旧 lib 版本的 `all` 模块）版本。任何 native 输入或 payload 变化、任何 lib/include 变更都会拒绝该模式，应走普通发布/重建。
@@ -95,6 +95,9 @@ push/PR 运行轻量 `go-only-check`：purego compile-only 全部包/测试、bu
 不下载、不编译 libcronet。新身份机制只接受带有上述 provenance record 的
 新产物；历史上没有该记录的 artifact 失败关闭，不应伪造成已验证。第一次启用新 producer 需要一次新的原生 generation；
 之后同身份的 go-only 才能复用其记录。本次改动不改 JiejieBox 当前 86ab pin。
+
+一次性迁移用显式 `seed_upgrade=true`（仅手动、`publish=true`、`profile=jiejiebox`、`reuse_run_id` 为空、非 go_only/validate_only）：
+必须实际执行五个 native 生产 job（seed-upgrade 时禁用 build artifact cache，不允许空缓存 package），新产物全部有 identity 且对应 API 目标 job 的 `Build` step 为 `completed/success`，上一 published `go` 代五个目标全部没有任何 identity 记录，并且新五个 native payload 与旧代逐字节相同。只补观察证据，不改 native 字节；旧记录已有 identity 时再次使用、仅部分旧记录、任一 payload 改变、历史/复用 run、attempt 或 Build step 不符都拒绝。未启用该标志时 `validateNativeRefreshEvidence` 的真实字节刷新规则完全不变。
 
 ## 验证入口（在 JiejieBox 仓）
 

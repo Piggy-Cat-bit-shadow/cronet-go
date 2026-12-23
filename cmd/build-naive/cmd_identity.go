@@ -422,22 +422,25 @@ func captureNativeRuntime() nativeRuntimeIdentity {
 }
 
 type nativeIdentityRecord struct {
-	SchemaVersion        int    `json:"schema_version"`
-	Target               string `json:"target"`
-	SourceSHA256         string `json:"source_sha256"`
-	RecipeSHA256         string `json:"recipe_sha256"`
-	RuntimeSHA256        string `json:"runtime_sha256"`
-	ToolchainSHA256      string `json:"toolchain_sha256"`
-	ProducerRunID        string `json:"producer_run_id"`
-	ProducerRunAttempt   int    `json:"producer_run_attempt"`
-	ProducerCommit       string `json:"producer_commit"`
-	ProducerRepository   string `json:"producer_repository"`
-	ProducerWorkflowRef  string `json:"producer_workflow_ref"`
-	ProducerWorkflowPath string `json:"producer_workflow_path"`
-	ProducerRef          string `json:"producer_ref"`
-	ProducerEvent        string `json:"producer_event"`
-	ProducerJob          string `json:"producer_job"`
-	RequestedMacOSRunner string `json:"requested_macos_runner,omitempty"`
+	SchemaVersion        int                     `json:"schema_version"`
+	Target               string                  `json:"target"`
+	SourceSHA256         string                  `json:"source_sha256"`
+	RecipeSHA256         string                  `json:"recipe_sha256"`
+	RuntimeSHA256        string                  `json:"runtime_sha256"`
+	ToolchainSHA256      string                  `json:"toolchain_sha256"`
+	Toolchain            nativeToolchainIdentity `json:"toolchain"`
+	ProducerRunID        string                  `json:"producer_run_id"`
+	ProducerRunAttempt   int                     `json:"producer_run_attempt"`
+	ProducerCommit       string                  `json:"producer_commit"`
+	ProducerRepository   string                  `json:"producer_repository"`
+	ProducerWorkflowRef  string                  `json:"producer_workflow_ref"`
+	ProducerWorkflowPath string                  `json:"producer_workflow_path"`
+	ProducerRef          string                  `json:"producer_ref"`
+	ProducerEvent        string                  `json:"producer_event"`
+	ProducerHeadBranch   string                  `json:"producer_head_branch"`
+	ProducerJob          string                  `json:"producer_job"`
+	SeedUpgrade          bool                    `json:"seed_upgrade"`
+	RequestedMacOSRunner string                  `json:"requested_macos_runner,omitempty"`
 }
 
 func hexDigest(value string) bool {
@@ -464,8 +467,87 @@ func validateNativeIdentityRecord(record nativeIdentityRecord, target string) er
 		return fmt.Errorf("target %s native identity is missing a valid producer run/attempt/commit", target)
 	}
 	if record.ProducerRepository == "" || record.ProducerWorkflowRef == "" || record.ProducerWorkflowPath == "" ||
-		record.ProducerRef == "" || record.ProducerEvent == "" || record.ProducerJob == "" {
+		record.ProducerRef == "" || record.ProducerEvent == "" || record.ProducerHeadBranch == "" || record.ProducerJob == "" {
 		return fmt.Errorf("target %s native identity is missing producer repository/workflow/ref/event/job", target)
+	}
+	if err := validateRecordedToolchain(record, target); err != nil {
+		return err
+	}
+	return nil
+}
+
+func expectedControlledOutputDirectory(target string) string {
+	switch target {
+	case "android_arm64":
+		return "out/cronet-android-arm64"
+	case "android_amd64":
+		return "out/cronet-android-x64"
+	case "windows_amd64":
+		return "out/cronet-win-x64"
+	case "darwin_arm64":
+		return "out/cronet-mac-arm64"
+	case "ios_arm64":
+		return "out/cronet-iphoneos-arm64"
+	default:
+		return ""
+	}
+}
+
+func expectedControlledHostOS(target string) string {
+	switch target {
+	case "android_arm64", "android_amd64":
+		return "linux"
+	case "windows_amd64":
+		return "windows"
+	case "darwin_arm64", "ios_arm64":
+		return "darwin"
+	default:
+		return ""
+	}
+}
+
+func hasSuccessfulProbe(probes []nativeProbe, name string) bool {
+	for _, probe := range probes {
+		if probe.Name == name && probe.Status == "ok" && strings.TrimSpace(probe.Output) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// validateRecordedToolchain rejects a digest-only record. The complete observed
+// runtime and clang/gn output must travel in the artifact, and both hashes must
+// be independently reproducible from those values. This lets a publisher/auditor
+// inspect versions instead of trusting an opaque digest.
+func validateRecordedToolchain(record nativeIdentityRecord, target string) error {
+	toolchain := record.Toolchain
+	if toolchain.SchemaVersion != nativeIdentitySchemaVersion {
+		return fmt.Errorf("target %s recorded toolchain has unsupported schema_version %d", target, toolchain.SchemaVersion)
+	}
+	if expected := expectedControlledOutputDirectory(target); expected == "" || toolchain.OutputDirectory != expected {
+		return fmt.Errorf("target %s recorded toolchain directory %q does not match expected %q", target, toolchain.OutputDirectory, expected)
+	}
+	if toolchain.GOOS != expectedControlledHostOS(target) {
+		return fmt.Errorf("target %s recorded host os %q does not match expected %q", target, toolchain.GOOS, expectedControlledHostOS(target))
+	}
+	if toolchain.Runtime.SchemaVersion != nativeIdentitySchemaVersion || toolchain.Runtime.SHA256 != record.RuntimeSHA256 {
+		return fmt.Errorf("target %s recorded runtime schema/digest does not match native identity", target)
+	}
+	runtimeDigest, err := runtimeIdentityDigest(toolchain.Runtime)
+	if err != nil || runtimeDigest != record.RuntimeSHA256 || runtimeDigest != toolchain.RuntimeSHA256 {
+		return fmt.Errorf("target %s recorded runtime digest cannot be reproduced from observed values", target)
+	}
+	if len(toolchain.Runtime.Probes) == 0 || len(toolchain.Probes) < 2 ||
+		!hasSuccessfulProbe(toolchain.Probes, "chromium clang --version") || !hasSuccessfulProbe(toolchain.Probes, "chromium gn --version") {
+		return fmt.Errorf("target %s recorded toolchain is missing complete successful clang/gn/runtime observations", target)
+	}
+	canonical, err := json.Marshal(toolchain)
+	if err != nil {
+		return err
+	}
+	digest := sha256.Sum256(canonical)
+	if hex.EncodeToString(digest[:]) != record.ToolchainSHA256 {
+		return fmt.Errorf("target %s recorded toolchain digest cannot be reproduced from observed values", target)
 	}
 	return nil
 }
@@ -507,7 +589,7 @@ func loadNativeIdentityRecordAt(directory, ref, target string) (nativeIdentityRe
 // source and recipe must equal identities independently read from the checked-
 // out git tree, and the producer run id must equal the run we intentionally
 // downloaded from (or this run for fresh artifacts).
-func validateNativeIdentityEvidence(directory, expectedRunID, producerEvidencePath string) error {
+func validateNativeIdentityEvidence(directory, expectedRunID, currentRunID, producerEvidencePath string) error {
 	expected, err := staticNativeIdentityAt(directory, "HEAD")
 	if err != nil {
 		return err
@@ -539,7 +621,7 @@ func validateNativeIdentityEvidence(directory, expectedRunID, producerEvidencePa
 		if record.ProducerRunID != expectedRunID {
 			return fmt.Errorf("target %s native identity producer run %s does not match selected run %s", target, record.ProducerRunID, expectedRunID)
 		}
-		if err := validateProducerEvidence(record, target, expectedRunID, evidence); err != nil {
+		if err := validateProducerEvidence(record, target, expectedRunID, currentRunID, evidence); err != nil {
 			return err
 		}
 	}
@@ -636,7 +718,7 @@ func writeNativeToolchainIdentity(srcDirectory, outputDirectory string) error {
 	return os.WriteFile(filepath.Join(directory, nativeToolchainFileName), append(raw, '\n'), 0o644)
 }
 
-func writeNativeIdentityRecord(directory string, target Target, output, requestedRunner string) error {
+func writeNativeIdentityRecord(directory string, target Target, output, requestedRunner string, seedUpgrade bool) error {
 	identity, err := staticNativeIdentityAt(directory, "HEAD")
 	if err != nil {
 		return err
@@ -661,7 +743,11 @@ func writeNativeIdentityRecord(directory string, target Target, output, requeste
 	if err != nil || recomputedRuntime != observed.RuntimeSHA256 {
 		return fmt.Errorf("observed native toolchain for %s has inconsistent runtime identity", targetName)
 	}
-	toolchainDigest := sha256.Sum256(toolchain)
+	canonicalToolchain, err := json.Marshal(observed)
+	if err != nil {
+		return err
+	}
+	toolchainDigest := sha256.Sum256(canonicalToolchain)
 	commit, err := gitNativeIdentityOutput(directory, "rev-parse", "HEAD")
 	if err != nil {
 		return err
@@ -672,6 +758,10 @@ func writeNativeIdentityRecord(directory string, target Target, output, requeste
 	}
 	repository := os.Getenv("GITHUB_REPOSITORY")
 	workflowRef := os.Getenv("GITHUB_WORKFLOW_REF")
+	headBranch := os.Getenv("GITHUB_HEAD_REF")
+	if headBranch == "" {
+		headBranch = os.Getenv("GITHUB_REF_NAME")
+	}
 	record := nativeIdentityRecord{
 		SchemaVersion:        nativeIdentitySchemaVersion,
 		Target:               targetName,
@@ -679,6 +769,7 @@ func writeNativeIdentityRecord(directory string, target Target, output, requeste
 		RecipeSHA256:         identity.RecipeSHA256,
 		RuntimeSHA256:        observed.RuntimeSHA256,
 		ToolchainSHA256:      hex.EncodeToString(toolchainDigest[:]),
+		Toolchain:            observed,
 		ProducerRunID:        os.Getenv("GITHUB_RUN_ID"),
 		ProducerRunAttempt:   attempt,
 		ProducerCommit:       strings.TrimSpace(string(commit)),
@@ -687,7 +778,9 @@ func writeNativeIdentityRecord(directory string, target Target, output, requeste
 		ProducerWorkflowPath: workflowPathFromRef(repository, workflowRef),
 		ProducerRef:          os.Getenv("GITHUB_REF"),
 		ProducerEvent:        os.Getenv("GITHUB_EVENT_NAME"),
+		ProducerHeadBranch:   headBranch,
 		ProducerJob:          os.Getenv("GITHUB_JOB"),
+		SeedUpgrade:          seedUpgrade,
 		RequestedMacOSRunner: requestedRunner,
 	}
 	if err := validateNativeIdentityRecord(record, targetName); err != nil {
@@ -712,6 +805,7 @@ var (
 	identityHead            string
 	identityOutput          string
 	identityRequestedRunner string
+	identitySeedUpgrade     bool
 )
 
 var commandNativeIdentity = &cobra.Command{
@@ -768,7 +862,7 @@ var commandNativeIdentityRecord = &cobra.Command{
 		if output == "" {
 			output = nativeIdentityRecordPath(getLibraryDirectoryName(targets[0]))
 		}
-		if err := writeNativeIdentityRecord(projectRoot, targets[0], output, identityRequestedRunner); err != nil {
+		if err := writeNativeIdentityRecord(projectRoot, targets[0], output, identityRequestedRunner, identitySeedUpgrade); err != nil {
 			logFatalIdentity(err)
 		}
 	},
@@ -788,4 +882,5 @@ func init() {
 	commandNativeIdentityRuntime.Flags().StringVar(&identityOutput, "json", "", "optional path for the full observed runtime identity JSON")
 	commandNativeIdentityRecord.Flags().StringVar(&identityOutput, "output", "", "record output path (relative to project root)")
 	commandNativeIdentityRecord.Flags().StringVar(&identityRequestedRunner, "requested-macos-runner", "", "requested dispatch runner label, recorded for audit/reuse")
+	commandNativeIdentityRecord.Flags().BoolVar(&identitySeedUpgrade, "seed-upgrade", false, "record that this producer was built by a transient legacy seed-upgrade dispatch")
 }

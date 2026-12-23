@@ -104,6 +104,8 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 		"NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id || github.run_id }}",
 		"--producer-evidence \"${RUNNER_TEMP}/e07-producer-evidence.json\"",
 		"scripts/ci/fetch-producer-evidence.sh",
+		"if [ \"${{ inputs.seed_upgrade || 'false' }}\" = \"true\" ]; then",
+		"extra+=(--seed-upgrade)",
 		"extra+=(--go-only --validate-only --candidate-dir \"${RUNNER_TEMP}/e07-candidate\")",
 		"extra+=(--candidate-identity-output \"${RUNNER_TEMP}/e07-candidate-identity.json\")",
 		"Upload the validated artifact manifest for cross-platform checks",
@@ -158,6 +160,20 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 	if strings.Count(publish, "if: inputs.go_only") < 5 {
 		t.Error("go-only preflight link/upload steps are not wired for both validation and real publish")
 	}
+	if got := strings.Count(workflow, "if: inputs.seed_upgrade != true"); got != 5 {
+		t.Errorf("native build cache bypass for seed-upgrade = %d, want 5", got)
+	}
+	if got := strings.Count(workflow, "--seed-upgrade=${{ inputs.seed_upgrade || 'false' }}"); got != 5 {
+		t.Errorf("seed-upgrade record wiring = %d, want 5", got)
+	}
+	for _, required := range []string{
+		"      seed_upgrade:\n",
+		"seed_upgrade requires publish=true, profile=jiejiebox, no reuse_run_id, and neither go_only nor validate_only",
+	} {
+		if !strings.Contains(workflow, required) {
+			t.Errorf("workflow is missing seed-upgrade guard %q", required)
+		}
+	}
 	for _, flag := range []string{"validate-only", "candidate-dir"} {
 		definition := commandPublish.Flags().Lookup(flag)
 		if definition == nil || definition.DefValue != "" && definition.DefValue != "false" {
@@ -203,8 +219,9 @@ func TestProducerEvidenceFetchScriptIsReadOnlyEvidence(t *testing.T) {
 	text := string(raw)
 	for _, required := range []string{
 		`gh api "repos/${repo}/actions/runs/${run_id}"`,
-		`/actions/runs/${run_id}/attempts/${attempt}/jobs?per_page=100`,
-		`"run_attempt"`, `"head_sha"`, `"path"`, `"name"`, `"status"`, `"conclusion"`,
+		`repos/${repo}/actions/workflows/${workflow_file}`,
+		`--paginate --slurp "repos/${repo}/actions/runs/${run_id}/attempts/${attempt}/jobs?per_page=100"`,
+		`"run_attempt"`, `"head_sha"`, `"path"`, `"name"`, `"status"`, `"conclusion"`, `"workflow_id"`, `"steps"`,
 	} {
 		if !strings.Contains(text, required) {
 			t.Errorf("producer evidence helper missing %q", required)

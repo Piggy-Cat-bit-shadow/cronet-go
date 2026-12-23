@@ -246,6 +246,10 @@ func TestRecordUsesObservedToolchainRuntimeNotCallerSuppliedLabel(t *testing.T) 
 		GOARCH:          "amd64",
 		Runtime:         observed,
 		RuntimeSHA256:   observedRuntime,
+		Probes: []nativeProbe{
+			{Name: "chromium clang --version", Status: "ok", Output: "clang version fixture"},
+			{Name: "chromium gn --version", Status: "ok", Output: "gn version fixture"},
+		},
 	}
 	raw, err := json.MarshalIndent(toolchain, "", "  ")
 	if err != nil {
@@ -258,9 +262,10 @@ func TestRecordUsesObservedToolchainRuntimeNotCallerSuppliedLabel(t *testing.T) 
 	t.Setenv("GITHUB_REPOSITORY", fixtureProducerRepo)
 	t.Setenv("GITHUB_WORKFLOW_REF", fixtureProducerRepo+"/"+nativeIdentityWorkflow+"@refs/heads/main")
 	t.Setenv("GITHUB_REF", "refs/heads/main")
+	t.Setenv("GITHUB_REF_NAME", "main")
 	t.Setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
 	output := filepath.Join(directory, filepath.FromSlash(nativeIdentityRecordPath("android_arm64")))
-	if err := writeNativeIdentityRecord(directory, target, output, ""); err != nil {
+	if err := writeNativeIdentityRecord(directory, target, output, "", false); err != nil {
 		t.Fatal(err)
 	}
 	record, err := readNativeIdentityRecord(output)
@@ -270,6 +275,11 @@ func TestRecordUsesObservedToolchainRuntimeNotCallerSuppliedLabel(t *testing.T) 
 	if record.RuntimeSHA256 != observedRuntime {
 		t.Fatalf("recorded runtime = %s, want observed toolchain runtime %s", record.RuntimeSHA256, observedRuntime)
 	}
+	if len(record.Toolchain.Probes) != 2 || record.Toolchain.Probes[0].Output != "clang version fixture" ||
+		record.Toolchain.Probes[1].Output != "gn version fixture" ||
+		len(record.Toolchain.Runtime.Probes) == 0 || record.Toolchain.Runtime.Probes[0].Output != "go version go1.25.5 linux/amd64" {
+		t.Fatalf("artifact record does not carry the full inspectable toolchain/runtime values: %+v", record.Toolchain)
+	}
 	if record.ProducerRunAttempt != fixtureProducerRunAttempt || record.ProducerRepository != fixtureProducerRepo ||
 		record.ProducerWorkflowPath != nativeIdentityWorkflow || record.ProducerEvent != "workflow_dispatch" ||
 		record.ProducerRef != "refs/heads/main" || record.ProducerJob != "android" {
@@ -278,7 +288,7 @@ func TestRecordUsesObservedToolchainRuntimeNotCallerSuppliedLabel(t *testing.T) 
 	if err := os.Remove(toolchainPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeNativeIdentityRecord(directory, target, output, ""); err == nil || !strings.Contains(err.Error(), "observed native toolchain") {
+	if err := writeNativeIdentityRecord(directory, target, output, "", false); err == nil || !strings.Contains(err.Error(), "observed native toolchain") {
 		t.Fatalf("missing observed toolchain must fail closed, got %v", err)
 	}
 }
@@ -293,7 +303,7 @@ func TestNativeIdentityRecordRejectsForgeryAndUnknowns(t *testing.T) {
 		t.Fatalf("fixture record must be valid: %v", err)
 	}
 	evidencePath := writeNativeProducerEvidenceForFixture(t, directory, fixtureProducerRunID, record.ProducerCommit, fixtureProducerRunAttempt)
-	if err := validateNativeIdentityEvidence(directory, fixtureProducerRunID, evidencePath); err != nil {
+	if err := validateNativeIdentityEvidence(directory, fixtureProducerRunID, fixtureProducerRunID, evidencePath); err != nil {
 		t.Fatalf("complete fixture identity must validate: %v", err)
 	}
 	if err := validateGoOnlyNativeIdentityEvidence(directory, "go"); err != nil {
@@ -324,20 +334,21 @@ func TestNativeIdentityRecordRejectsForgeryAndUnknowns(t *testing.T) {
 	}
 
 	// A record from another run cannot be presented as evidence for the selected seed.
-	if err := validateNativeIdentityEvidence(directory, "another-run", evidencePath); err == nil || !strings.Contains(err.Error(), "producer run") {
+	if err := validateNativeIdentityEvidence(directory, "another-run", fixtureProducerRunID, evidencePath); err == nil || !strings.Contains(err.Error(), "producer run") {
 		t.Fatalf("wrong producer run must be rejected, got %v", err)
 	}
 	path := filepath.Join(directory, filepath.FromSlash(nativeIdentityRecordPath("android_arm64")))
-	bad := record
-	bad.Target = "android_arm64"
-	bad.ProducerRunID = fixtureProducerRunID
+	bad, err := readNativeIdentityRecord(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	bad.SourceSHA256 = strings.Repeat("33", 32)
 	raw, err := json.MarshalIndent(bad, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
 	writeTestFile(t, path, string(append(raw, '\n')))
-	if err := validateNativeIdentityEvidence(directory, fixtureProducerRunID, evidencePath); err == nil || !strings.Contains(err.Error(), "source identity") {
+	if err := validateNativeIdentityEvidence(directory, fixtureProducerRunID, fixtureProducerRunID, evidencePath); err == nil || !strings.Contains(err.Error(), "source identity") {
 		t.Fatalf("self-asserted source identity must be compared with the git tree, got %v", err)
 	}
 
@@ -350,8 +361,53 @@ func TestNativeIdentityRecordRejectsForgeryAndUnknowns(t *testing.T) {
 	if err := os.Remove(filepath.Join(missing, filepath.FromSlash(nativeIdentityRecordPath("windows_amd64")))); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateNativeIdentityEvidence(missing, fixtureProducerRunID, missingEvidence); err == nil || !strings.Contains(err.Error(), "windows_amd64") {
+	if err := validateNativeIdentityEvidence(missing, fixtureProducerRunID, fixtureProducerRunID, missingEvidence); err == nil || !strings.Contains(err.Error(), "windows_amd64") {
 		t.Fatalf("missing target identity must fail closed, got %v", err)
+	}
+}
+
+func TestNativeIdentityRecordRequiresInspectableToolchainObservations(t *testing.T) {
+	directory := setupPreviousRefRestoreFixture(t)
+	path := filepath.Join(directory, filepath.FromSlash(nativeIdentityRecordPath("android_arm64")))
+	for _, tc := range []struct {
+		name   string
+		mutate func(*nativeIdentityRecord)
+		want   string
+	}{
+		{name: "no embedded toolchain", mutate: func(r *nativeIdentityRecord) { r.Toolchain = nativeToolchainIdentity{} }, want: "toolchain"},
+		{name: "missing runtime probes", mutate: func(r *nativeIdentityRecord) {
+			rt := r.Toolchain.Runtime
+			rt.Probes = nil
+			r.Toolchain.Runtime = rt
+		}, want: "runtime digest cannot be reproduced"},
+		{name: "tampered runtime output", mutate: func(r *nativeIdentityRecord) {
+			rt := r.Toolchain.Runtime
+			rt.Probes = append([]nativeProbe(nil), rt.Probes...)
+			rt.Probes[0].Output += " tampered"
+			r.Toolchain.Runtime = rt
+		}, want: "runtime digest cannot be reproduced"},
+		{name: "tampered clang observation", mutate: func(r *nativeIdentityRecord) {
+			r.Toolchain.Probes = append([]nativeProbe(nil), r.Toolchain.Probes...)
+			r.Toolchain.Probes[0].Output += " tampered"
+		}, want: "toolchain digest cannot be reproduced"},
+		{name: "missing gn observation", mutate: func(r *nativeIdentityRecord) {
+			r.Toolchain.Probes = append([]nativeProbe(nil), r.Toolchain.Probes[:1]...)
+		}, want: "missing complete successful clang/gn/runtime observations"},
+		{name: "wrong observed target output directory", mutate: func(r *nativeIdentityRecord) {
+			r.Toolchain.OutputDirectory = "out/cronet-win-x64"
+		}, want: "does not match expected"},
+		{name: "wrong observed host OS", mutate: func(r *nativeIdentityRecord) { r.Toolchain.GOOS = "windows" }, want: "host os"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record, err := readNativeIdentityRecord(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(&record)
+			if err := validateNativeIdentityRecord(record, "android_arm64"); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("tampered evidence error = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }
 

@@ -29,6 +29,10 @@ on:
         description: 'Non-publishing go-only proof: requires go_only=true, publish=false and reuse_run_id. Validates/materializes a local candidate and runs Go link checks, but never commits, tags, or pushes'
         type: boolean
         default: false
+      seed_upgrade:
+        description: 'One-time legacy migration only: explicit normal build of all five targets from a wholly identity-less old go generation, accepting byte-identical payloads only when fresh completed Build steps prove an actual current-run producer. Never combines with reuse/go_only'
+        type: boolean
+        default: false
       macos_runner:
         description: 'macOS runner for the ARM64 Darwin/iOS jobs. Prefer macos-15 (Apple Silicon); macos-15-intel is only a capacity fallback and never installs Homebrew build tools.'
         type: choice
@@ -133,6 +137,12 @@ jobs:
               exit 1
             fi
           fi
+          if [ "${{ inputs.seed_upgrade }}" = "true" ]; then
+            if [ "$profile" != "jiejiebox" ] || [ "${{ inputs.publish }}" != "true" ] || [ -n "${{ inputs.reuse_run_id }}" ] || [ "${{ inputs.go_only }}" = "true" ] || [ "${{ inputs.validate_only }}" = "true" ]; then
+              echo "seed_upgrade requires publish=true, profile=jiejiebox, no reuse_run_id, and neither go_only nor validate_only" >&2
+              exit 1
+            fi
+          fi
           echo "reuse=$reuse" >> "$GITHUB_OUTPUT"
           if [ "$profile" = full ]; then
             echo 'linux={"arch":["amd64","arm64","386","arm","loong64","mipsle","mips64le","riscv64"]}' >> "$GITHUB_OUTPUT"
@@ -215,6 +225,8 @@ jobs:
             naiveproxy/src/out/sysroot-build
           key: toolchain-linux-${{ matrix.arch }}-${{ steps.chromium.outputs.version }}-${{ needs.plan.outputs.native_source_digest }}-${{ needs.plan.outputs.native_recipe_digest }}-${{ steps.native_runtime.outputs.runtime_digest }}
       - name: Cache build artifacts
+        # A migration upgrade must run the real native producer, never a cache-only package.
+        if: inputs.seed_upgrade != true
         id: build-cache
         uses: actions/cache@v4
         with:
@@ -263,7 +275,7 @@ jobs:
           go run ./cmd/build-naive --target=linux/${{ matrix.arch }} package --local
           go run ./cmd/build-naive --target=linux/${{ matrix.arch }} package
       - name: Record producer-bound native input identity
-        run: go run ./cmd/build-naive --target=linux/${{ matrix.arch }} native-identity record
+        run: go run ./cmd/build-naive --target=linux/${{ matrix.arch }} native-identity record --seed-upgrade=${{ inputs.seed_upgrade || 'false' }}
       - name: Download clang and sysroot
         run: go run ./cmd/build-naive --target=linux/${{ matrix.arch }} download-toolchain
       - name: Install QEMU for cross-platform testing
@@ -336,6 +348,8 @@ jobs:
         id: native_runtime
         run: go run ./cmd/build-naive native-identity runtime >> "$GITHUB_OUTPUT"
       - name: Cache build artifacts
+        # A migration upgrade must run the real native producer, never a cache-only package.
+        if: inputs.seed_upgrade != true
         id: build-cache
         uses: actions/cache@v4
         with:
@@ -383,7 +397,7 @@ jobs:
           go run ./cmd/build-naive --target=${{ matrix.target }} package --local
           go run ./cmd/build-naive --target=${{ matrix.target }} package
       - name: Record producer-bound native input identity
-        run: go run ./cmd/build-naive --target=${{ matrix.target }} native-identity record --requested-macos-runner=${{ inputs.macos_runner || 'macos-15' }}
+        run: go run ./cmd/build-naive --target=${{ matrix.target }} native-identity record --seed-upgrade=${{ inputs.seed_upgrade || 'false' }} --requested-macos-runner=${{ inputs.macos_runner || 'macos-15' }}
       - name: Build and run test binary
         if: matrix.target == 'darwin/arm64'
         run: |
@@ -427,6 +441,8 @@ jobs:
         shell: bash
         run: go run ./cmd/build-naive native-identity runtime >> "$GITHUB_OUTPUT"
       - name: Cache build artifacts
+        # A migration upgrade must run the real native producer, never a cache-only package.
+        if: inputs.seed_upgrade != true
         id: build-cache
         uses: actions/cache@v4
         with:
@@ -483,7 +499,7 @@ jobs:
       - name: Package
         run: go run ./cmd/build-naive --target=windows/${{ matrix.arch }} package
       - name: Record producer-bound native input identity
-        run: go run ./cmd/build-naive --target=windows/${{ matrix.arch }} native-identity record
+        run: go run ./cmd/build-naive --target=windows/${{ matrix.arch }} native-identity record --seed-upgrade=${{ inputs.seed_upgrade || 'false' }}
       - name: Build and run test binary
         if: matrix.arch != 'arm64'
         shell: bash
@@ -527,6 +543,8 @@ jobs:
         id: native_runtime
         run: go run ./cmd/build-naive native-identity runtime >> "$GITHUB_OUTPUT"
       - name: Cache build artifacts
+        # A migration upgrade must run the real native producer, never a cache-only package.
+        if: inputs.seed_upgrade != true
         id: build-cache
         uses: actions/cache@v4
         with:
@@ -573,7 +591,7 @@ jobs:
           go run ./cmd/build-naive --target=android/${{ matrix.arch }} package --local
           go run ./cmd/build-naive --target=android/${{ matrix.arch }} package
       - name: Record producer-bound native input identity
-        run: go run ./cmd/build-naive --target=android/${{ matrix.arch }} native-identity record
+        run: go run ./cmd/build-naive --target=android/${{ matrix.arch }} native-identity record --seed-upgrade=${{ inputs.seed_upgrade || 'false' }}
       - name: Setup Android NDK
         uses: nttld/setup-ndk@v1
         id: setup-ndk
@@ -626,6 +644,8 @@ jobs:
             naiveproxy/src/out/sysroot-build
           key: toolchain-linux-musl-${{ matrix.arch }}-${{ steps.chromium.outputs.version }}-${{ needs.plan.outputs.native_source_digest }}-${{ needs.plan.outputs.native_recipe_digest }}-${{ steps.native_runtime.outputs.runtime_digest }}
       - name: Cache build artifacts
+        # A migration upgrade must run the real native producer, never a cache-only package.
+        if: inputs.seed_upgrade != true
         id: build-cache
         uses: actions/cache@v4
         with:
@@ -671,7 +691,7 @@ jobs:
           go run ./cmd/build-naive --target=linux/${{ matrix.arch }} --libc=musl package --local
           go run ./cmd/build-naive --target=linux/${{ matrix.arch }} --libc=musl package
       - name: Record producer-bound native input identity
-        run: go run ./cmd/build-naive --target=linux/${{ matrix.arch }} --libc=musl native-identity record
+        run: go run ./cmd/build-naive --target=linux/${{ matrix.arch }} --libc=musl native-identity record --seed-upgrade=${{ inputs.seed_upgrade || 'false' }}
       - name: Download toolchain
         run: go run ./cmd/build-naive --target=linux/${{ matrix.arch }} --libc=musl download-toolchain
       - name: Install QEMU for cross-platform testing
@@ -1253,6 +1273,9 @@ jobs:
             # after both platform link jobs have produced successful receipts.
             extra+=(--go-only --validate-only --candidate-dir "${RUNNER_TEMP}/e07-candidate")
             extra+=(--candidate-identity-output "${RUNNER_TEMP}/e07-candidate-identity.json")
+          fi
+          if [ "${{ inputs.seed_upgrade || 'false' }}" = "true" ]; then
+            extra+=(--seed-upgrade)
           fi
           go run ./cmd/build-naive publish --branch "${TARGET_BRANCH}" "${extra[@]}"
 

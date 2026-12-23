@@ -278,7 +278,11 @@ func writeNativeProducerEvidenceForFixture(t *testing.T, directory, runID, headS
 			Path:       nativeIdentityWorkflow,
 			HeadBranch: "main",
 			Event:      "workflow_dispatch",
+			WorkflowID: 1234567,
+			Status:     "in_progress",
+			Conclusion: "",
 		},
+		Workflow: githubWorkflowEvidence{ID: 1234567, Path: nativeIdentityWorkflow, Name: "Build", State: "active"},
 	}
 	evidence.Run.Repository.FullName = fixtureProducerRepo
 	for _, target := range controlledPublishTargets {
@@ -290,6 +294,7 @@ func writeNativeProducerEvidenceForFixture(t *testing.T, directory, runID, headS
 			Name:       expectedProducerJobNames[target],
 			Status:     "completed",
 			Conclusion: "success",
+			Steps:      []githubStepEvidence{{Name: "Build", Status: "completed", Conclusion: "success"}},
 		})
 	}
 	evidence.Jobs.TotalCount = len(evidence.Jobs.Jobs)
@@ -311,6 +316,35 @@ func mustInt64Fixture(t *testing.T, value string) int64 {
 	return parsed
 }
 
+func fixtureNativeToolchain(target string) nativeToolchainIdentity {
+	observedRuntime := nativeRuntimeIdentity{
+		SchemaVersion: nativeIdentitySchemaVersion,
+		GOOS:          expectedControlledHostOS(target),
+		GOARCH:        "amd64",
+		Environment:   []string{"ImageOS=fixture", "ImageVersion=fixture-1"},
+		Probes: []nativeProbe{
+			{Name: "go version", Status: "ok", Output: "go version go1.25.5 " + expectedControlledHostOS(target) + "/amd64"},
+		},
+	}
+	runtimeSHA, err := runtimeIdentityDigest(observedRuntime)
+	if err != nil {
+		panic(err)
+	}
+	observedRuntime.SHA256 = runtimeSHA
+	return nativeToolchainIdentity{
+		SchemaVersion:   nativeIdentitySchemaVersion,
+		OutputDirectory: expectedControlledOutputDirectory(target),
+		GOOS:            expectedControlledHostOS(target),
+		GOARCH:          "amd64",
+		Runtime:         observedRuntime,
+		RuntimeSHA256:   runtimeSHA,
+		Probes: []nativeProbe{
+			{Name: "chromium clang --version", Status: "ok", Output: "clang version fixture"},
+			{Name: "chromium gn --version", Status: "ok", Output: "fixture-gn-version"},
+		},
+	}
+}
+
 func writeNativeIdentityRecordsForFixture(t *testing.T, directory string, mutate func(target string, record *nativeIdentityRecord)) {
 	t.Helper()
 	identity, err := staticNativeIdentityAt(directory, "HEAD")
@@ -319,13 +353,20 @@ func writeNativeIdentityRecordsForFixture(t *testing.T, directory string, mutate
 	}
 	for _, target := range controlledPublishTargets {
 		workflowRef := fixtureProducerRepo + "/" + nativeIdentityWorkflow + "@refs/heads/main"
+		toolchain := fixtureNativeToolchain(target)
+		canonicalToolchain, err := json.Marshal(toolchain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		toolchainDigest := sha256.Sum256(canonicalToolchain)
 		record := nativeIdentityRecord{
 			SchemaVersion:        nativeIdentitySchemaVersion,
 			Target:               target,
 			SourceSHA256:         identity.SourceSHA256,
 			RecipeSHA256:         identity.RecipeSHA256,
-			RuntimeSHA256:        strings.Repeat("11", 32),
-			ToolchainSHA256:      strings.Repeat("22", 32),
+			RuntimeSHA256:        toolchain.RuntimeSHA256,
+			ToolchainSHA256:      hex.EncodeToString(toolchainDigest[:]),
+			Toolchain:            toolchain,
 			ProducerRunID:        fixtureProducerRunID,
 			ProducerRunAttempt:   fixtureProducerRunAttempt,
 			ProducerCommit:       strings.TrimSpace(runCommandOutput(directory, "git", "rev-parse", "HEAD")),
@@ -334,6 +375,7 @@ func writeNativeIdentityRecordsForFixture(t *testing.T, directory string, mutate
 			ProducerWorkflowPath: nativeIdentityWorkflow,
 			ProducerRef:          "refs/heads/main",
 			ProducerEvent:        "workflow_dispatch",
+			ProducerHeadBranch:   "main",
 			ProducerJob:          fixtureProducerJob(target),
 		}
 		if mutate != nil {

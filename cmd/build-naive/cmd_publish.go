@@ -28,6 +28,7 @@ var (
 	publishCandidateIdentityOutput string
 	publishLinkReportDir           string
 	publishProducerEvidence        string
+	publishSeedUpgrade             bool
 )
 
 // controlledPublishTargets is the only publish set this repository may relabel.
@@ -102,6 +103,7 @@ func init() {
 	commandPublish.Flags().StringVar(&publishCandidateIdentityOutput, "candidate-identity-output", "", "Optional validate-only JSON receipt binding candidate source/recipe/payloads for link reports")
 	commandPublish.Flags().StringVar(&publishLinkReportDir, "link-report-dir", "", "Directory of five successful link reports required before a real go-only publish writes any ref")
 	commandPublish.Flags().StringVar(&publishProducerEvidence, "producer-evidence", "", "JSON file containing the selected producer run and jobs fetched independently from GitHub Actions")
+	commandPublish.Flags().BoolVar(&publishSeedUpgrade, "seed-upgrade", false, "One-time legacy migration: accept freshly built current-run records with the same five payload bytes and no prior identity records")
 	mainCommand.AddCommand(commandPublish)
 }
 
@@ -109,6 +111,12 @@ func publish() {
 	log.Printf("Publishing to %s branch...", publishBranch)
 	if publishValidateOnly && !publishGoOnly {
 		log.Fatal("validate-only is only supported with go-only")
+	}
+	if publishSeedUpgrade && (publishGoOnly || publishValidateOnly) {
+		log.Fatal("seed-upgrade is separate from go-only/validate-only and cannot reuse native artifacts")
+	}
+	if publishSeedUpgrade && (os.Getenv("NATIVE_IDENTITY_RUN_ID") == "" || os.Getenv("NATIVE_IDENTITY_RUN_ID") != os.Getenv("GITHUB_RUN_ID")) {
+		log.Fatal("seed-upgrade requires artifacts produced by the current GitHub run, not a historical reuse")
 	}
 
 	mainCommit := strings.TrimSpace(runCommandOutput(projectRoot, "git", "rev-parse", "HEAD"))
@@ -136,7 +144,7 @@ func publish() {
 	if err := validateControlledArtifactManifest(manifestPath, projectRoot, mainCommit); err != nil {
 		log.Fatalf("refusing publish: invalid artifact manifest: %v", err)
 	}
-	if err := validateNativeIdentityEvidence(projectRoot, os.Getenv("NATIVE_IDENTITY_RUN_ID"), publishProducerEvidence); err != nil {
+	if err := validateNativeIdentityEvidence(projectRoot, os.Getenv("NATIVE_IDENTITY_RUN_ID"), os.Getenv("GITHUB_RUN_ID"), publishProducerEvidence); err != nil {
 		log.Fatalf("refusing publish: invalid native identity evidence: %v", err)
 	}
 	// Empty --targets is rejected above. Every successful path is a controlled
@@ -253,14 +261,22 @@ func publish() {
 		if err := validateRefreshedTargets(requestedTargets, refreshedTargets); err != nil {
 			log.Fatalf("refusing publish: %v", err)
 		}
-		if err := validateNativeRefreshEvidence(temporaryDirectory, previousRef); err != nil {
-			log.Fatalf("refusing publish: %v", err)
+		if publishSeedUpgrade {
+			if err := validateLegacySeedUpgradeEvidence(temporaryDirectory, previousRef, publishProducerEvidence, os.Getenv("NATIVE_IDENTITY_RUN_ID"), os.Getenv("GITHUB_RUN_ID")); err != nil {
+				log.Fatalf("refusing seed-upgrade: %v", err)
+			}
+		} else {
+			if err := validateNativeRefreshEvidence(temporaryDirectory, previousRef); err != nil {
+				log.Fatalf("refusing publish: %v", err)
+			}
 		}
 	}
 
 	commitMessage := fmt.Sprintf("Build from %s", mainCommit[:8])
 	if publishGoOnly {
 		commitMessage += "\n\nGo-only update: native libraries, include files and lib module versions unchanged from " + previousRef
+	} else if publishSeedUpgrade {
+		commitMessage += "\n\nIdentity-only legacy seed upgrade: five native payloads byte-identical to " + previousRef + " and observed-identity evidence added by a fresh completed producer run"
 	} else if len(refreshedTargets) > 0 {
 		commitMessage += "\n\nRebuilt native libraries: " + strings.Join(refreshedTargets, ", ")
 	}
