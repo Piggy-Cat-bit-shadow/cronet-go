@@ -940,7 +940,7 @@ func TestDarwinWorkflowPrefersAppleSiliconAndNeverInstallsHomebrewBuildTools(t *
 	for _, required := range []string{
 		"      macos_runner:\n",
 		"        type: choice\n",
-		"        options: [macos-15, macos-15-intel]",
+		"        options: [macos-15, macos-15-intel, cronet-mac]",
 		"        default: macos-15",
 		"        options: [main, jiejiebox, full]",
 	} {
@@ -955,7 +955,7 @@ func TestDarwinWorkflowPrefersAppleSiliconAndNeverInstallsHomebrewBuildTools(t *
 	}
 	darwin := text[darwinStart : darwinStart+darwinEndRelative]
 	for _, required := range []string{
-		"runs-on: ${{ inputs.macos_runner || 'macos-15' }}",
+		`runs-on: ${{ inputs.macos_runner == 'cronet-mac' && fromJSON('["self-hosted", "macOS", "ARM64", "cronet-mac"]') || inputs.macos_runner || 'macos-15' }}`,
 		"timeout-minutes: 5",
 		"HOMEBREW_NO_AUTO_UPDATE",
 		"if ! command -v ninja >/dev/null 2>&1; then",

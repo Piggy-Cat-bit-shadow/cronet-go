@@ -233,3 +233,60 @@ func TestProducerEvidenceFetchScriptIsReadOnlyEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestCronetMacIsExplicitTrustedMainDispatchOnly(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", nativeIdentityWorkflow))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflow := string(raw)
+	dispatchStart := strings.Index(workflow, "\n  workflow_dispatch:\n")
+	dispatchEnd := strings.Index(workflow[dispatchStart:], "\n  push:\n")
+	if dispatchStart < 0 || dispatchEnd < 0 {
+		t.Fatal("cannot find workflow_dispatch inputs block")
+	}
+	dispatch := workflow[dispatchStart : dispatchStart+dispatchEnd]
+	for _, required := range []string{
+		"options: [macos-15, macos-15-intel, cronet-mac]",
+		"default: macos-15",
+		"explicit self-hosted ARM64 fallback",
+		"only for workflow_dispatch on refs/heads/main",
+	} {
+		if !strings.Contains(dispatch, required) {
+			t.Errorf("workflow_dispatch macos_runner definition missing %q", required)
+		}
+	}
+	runnerExpr := `runs-on: ${{ inputs.macos_runner == 'cronet-mac' && fromJSON('["self-hosted", "macOS", "ARM64", "cronet-mac"]') || inputs.macos_runner || 'macos-15' }}`
+	guard := `(inputs.macos_runner != 'cronet-mac' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))`
+	for _, job := range []string{"darwin", "validate-go-only-apple"} {
+		block := workflowJobText(t, workflow, job)
+		if !strings.Contains(block, runnerExpr) {
+			t.Errorf("%s must select full self-hosted label set only for cronet-mac and keep hosted default", job)
+		}
+		if !strings.Contains(block, guard) {
+			t.Errorf("%s is missing trusted-main-dispatch guard", job)
+		}
+	}
+	for _, required := range []string{
+		`if [ "${{ inputs.macos_runner }}" = "cronet-mac" ]; then`,
+		`[ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ github.ref }}" != "refs/heads/main" ]`,
+		"cronet-mac is only allowed for workflow_dispatch on refs/heads/main",
+	} {
+		if !strings.Contains(workflow, required) {
+			t.Errorf("plan is missing early cronet-mac trust guard %q", required)
+		}
+	}
+	push := strings.Index(workflow, "\n  push:\n")
+	pull := strings.Index(workflow, "\n  pull_request:\n")
+	if push < 0 || pull < 0 {
+		t.Fatal("push/pull_request trigger block missing")
+	}
+	triggerEnd := strings.Index(workflow[push:], "\n# The publish")
+	if triggerEnd < 0 {
+		t.Fatal("cannot find end of push/pull_request trigger block")
+	}
+	triggers := workflow[push : push+triggerEnd]
+	if strings.Contains(triggers, "macos_runner:") || strings.Contains(triggers, "cronet-mac") || strings.Contains(triggers, "inputs:") {
+		t.Error("push/pull_request triggers must not supply or route the self-hosted macos_runner input")
+	}
+}

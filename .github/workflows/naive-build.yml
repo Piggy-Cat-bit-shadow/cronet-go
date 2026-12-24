@@ -34,9 +34,9 @@ on:
         type: boolean
         default: false
       macos_runner:
-        description: 'macOS runner for the ARM64 Darwin/iOS jobs. Prefer macos-15 (Apple Silicon); macos-15-intel is only a capacity fallback and never installs Homebrew build tools.'
+        description: 'macOS runner for the ARM64 Darwin/iOS jobs. Default macos-15 is GitHub-hosted; macos-15-intel is only a capacity fallback. cronet-mac is the explicit self-hosted ARM64 fallback and is allowed only for workflow_dispatch on refs/heads/main.'
         type: choice
-        options: [macos-15, macos-15-intel]
+        options: [macos-15, macos-15-intel, cronet-mac]
         default: macos-15
   push:
     branches: [main, dev]
@@ -140,6 +140,12 @@ jobs:
           if [ "${{ inputs.seed_upgrade }}" = "true" ]; then
             if [ "$profile" != "jiejiebox" ] || [ "${{ inputs.publish }}" != "true" ] || [ -n "${{ inputs.reuse_run_id }}" ] || [ "${{ inputs.go_only }}" = "true" ] || [ "${{ inputs.validate_only }}" = "true" ]; then
               echo "seed_upgrade requires publish=true, profile=jiejiebox, no reuse_run_id, and neither go_only nor validate_only" >&2
+              exit 1
+            fi
+          fi
+          if [ "${{ inputs.macos_runner }}" = "cronet-mac" ]; then
+            if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ github.ref }}" != "refs/heads/main" ]; then
+              echo "cronet-mac is only allowed for workflow_dispatch on refs/heads/main" >&2
               exit 1
             fi
           fi
@@ -322,12 +328,15 @@ jobs:
 
   darwin:
     needs: plan
-    if: needs.plan.outputs.build_native == 'true' && (needs.plan.outputs.profile != 'jiejiebox' || needs.plan.outputs.reuse != 'true')
+    if: |
+      needs.plan.outputs.build_native == 'true'
+      && (needs.plan.outputs.profile != 'jiejiebox' || needs.plan.outputs.reuse != 'true')
+      && (inputs.macos_runner != 'cronet-mac' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     # Both targets (darwin/arm64 and ios/arm64) are ARM64. Prefer the Apple Silicon
     # macos-15 runner; macos-15-intel is a manual capacity fallback only. The
     # install step below never invokes Homebrew: on Intel its bottles may build
     # LLVM/Rust from source for hours before Chromium even starts.
-    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    runs-on: ${{ inputs.macos_runner == 'cronet-mac' && fromJSON('["self-hosted", "macOS", "ARM64", "cronet-mac"]') || inputs.macos_runner || 'macos-15' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.darwin) }}
@@ -1348,7 +1357,8 @@ jobs:
       always() && !cancelled()
       && inputs.go_only
       && needs.publish.result == 'success'
-    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+      && (inputs.macos_runner != 'cronet-mac' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ${{ inputs.macos_runner == 'cronet-mac' && fromJSON('["self-hosted", "macOS", "ARM64", "cronet-mac"]') || inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 30
     env:
       TARGET_BRANCH: ${{ github.ref_name == 'main' && 'go' || 'go_dev' }}
