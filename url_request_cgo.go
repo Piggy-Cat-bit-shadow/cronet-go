@@ -103,7 +103,7 @@ func (r URLRequest) Read(buffer Buffer) Result {
 // is complete and no further callback methods will be invoked. If the
 // request has completed or has not started, calling Cancel() has no
 // effect and URLRequestCallbackHandler.OnCanceled() will not be invoked. If the
-// Executor passed in to UrlRequest.InitWithParams() runs
+// Executor passed in to URLRequest.InitWithParams() runs
 // tasks on a single thread, and Cancel() is called on that thread,
 // no callback methods (besides URLRequestCallbackHandler.OnCanceled() will be invoked after
 // Cancel() is called. Otherwise, at most one callback method may be
