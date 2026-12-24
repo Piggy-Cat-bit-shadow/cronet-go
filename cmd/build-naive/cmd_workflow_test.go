@@ -144,7 +144,6 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 		"Fetch selected producer run and completed jobs (read-only API)",
 		"NATIVE_CANDIDATE_DIR: ${{ runner.temp }}/e07-candidate-${{ github.run_id }}-${{ github.run_attempt }}",
 		"NATIVE_CANDIDATE_IDENTITY_FILE: ${{ runner.temp }}/e07-candidate-${{ github.run_id }}-${{ github.run_attempt }}-identity.json",
-		"Remove this run's retained Apple candidate worktree",
 	} {
 		if !strings.Contains(apple, required) {
 			t.Errorf("Apple validate-only job is missing %q", required)
@@ -192,7 +191,7 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 	}
 }
 
-func TestWorkflowCandidateWorktreesUseUniquePathsAndTerminalCleanup(t *testing.T) {
+func TestWorkflowCandidateWorktreesUseUniquePathsWithoutShellDeletion(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", nativeIdentityWorkflow))
 	if err != nil {
 		t.Fatal(err)
@@ -204,9 +203,14 @@ func TestWorkflowCandidateWorktreesUseUniquePathsAndTerminalCleanup(t *testing.T
 		"NATIVE_CANDIDATE_DIR: ${{ runner.temp }}/e07-candidate\n",
 		"NATIVE_CANDIDATE_IDENTITY_FILE: ${{ runner.temp }}/e07-candidate-identity.json",
 		"e07-preflight-identity/e07-candidate-identity.json",
+		"Remove this run's retained",
+		"E07_CANDIDATE_DIR",
+		"git worktree remove",
+		"git worktree list",
+		"git worktree prune",
 	} {
 		if strings.Contains(workflow, forbidden) {
-			t.Errorf("workflow still uses a run-independent retained candidate path %q", forbidden)
+			t.Errorf("workflow contains forbidden unverified candidate cleanup or run-independent path %q", forbidden)
 		}
 	}
 	for _, line := range strings.Split(workflow, "\n") {
@@ -222,26 +226,18 @@ func TestWorkflowCandidateWorktreesUseUniquePathsAndTerminalCleanup(t *testing.T
 	if got := strings.Count(workflow, uniqueIdentity); got < 5 {
 		t.Errorf("run/attempt-unique candidate identity expression count = %d, want at least 5", got)
 	}
-	for _, tc := range []struct {
-		job, cleanupName string
-	}{
-		{"publish", "Remove this run's retained Ubuntu candidate worktree"},
-		{"validate-go-only-apple", "Remove this run's retained Apple candidate worktree"},
-	} {
-		job := workflowJobText(t, workflow, tc.job)
+	for _, jobName := range []string{"publish", "validate-go-only-apple"} {
+		job := workflowJobText(t, workflow, jobName)
 		for _, required := range []string{
 			"candidate_dir=\"${RUNNER_TEMP}/e07-candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}\"",
-			tc.cleanupName,
-			"if: always()",
-			"E07_CANDIDATE_DIR: " + uniqueDir,
-			`git worktree list --porcelain | grep -Fqx "worktree ${E07_CANDIDATE_DIR}"`,
-			`git worktree remove --force -- "${E07_CANDIDATE_DIR}"`,
+			"NATIVE_CANDIDATE_DIR: " + uniqueDir,
+			"NATIVE_CANDIDATE_IDENTITY_FILE: " + uniqueIdentity,
 		} {
 			if !strings.Contains(job, required) {
-				t.Errorf("%s job missing retry-safe candidate wiring %q", tc.job, required)
+				t.Errorf("%s job missing retry-safe candidate wiring %q", jobName, required)
 			}
 		}
-		if tc.job == "validate-go-only-apple" && !strings.Contains(job, "e07-preflight-identity/e07-candidate-${{ github.run_id }}-${{ github.run_attempt }}-identity.json") {
+		if jobName == "validate-go-only-apple" && !strings.Contains(job, "e07-preflight-identity/e07-candidate-${{ github.run_id }}-${{ github.run_attempt }}-identity.json") {
 			t.Error("Apple job preflight identity path does not match the run/attempt-unique artifact basename")
 		}
 	}

@@ -1403,16 +1403,6 @@ jobs:
           name: e07-link-reports-ubuntu
           path: ${{ runner.temp }}/e07-link-reports/
           retention-days: 1
-      - name: Remove this run's retained Ubuntu candidate worktree
-        if: always()
-        env:
-          E07_CANDIDATE_DIR: ${{ runner.temp }}/e07-candidate-${{ github.run_id }}-${{ github.run_attempt }}
-        run: |
-          set -euo pipefail
-          if git worktree list --porcelain | grep -Fqx "worktree ${E07_CANDIDATE_DIR}" || [ -e "${E07_CANDIDATE_DIR}" ]; then
-            git worktree remove --force -- "${E07_CANDIDATE_DIR}" || echo "warning: could not remove retained Ubuntu candidate worktree; next retry will use a new run/attempt path"
-          fi
-
       - name: Record the published revision
         id: published
         if: inputs.publish && !inputs.go_only && inputs.native_change_targets == ''
@@ -1623,16 +1613,6 @@ jobs:
             --producer-evidence "${RUNNER_TEMP}/e07-producer-evidence.json" \
             --native-change-targets "${NATIVE_CHANGE_TARGETS}" \
             --dry-run --link-report-dir "${verify_dir}"
-      - name: Remove this run's retained Apple candidate worktree
-        if: always()
-        env:
-          E07_CANDIDATE_DIR: ${{ runner.temp }}/e07-candidate-${{ github.run_id }}-${{ github.run_attempt }}
-        run: |
-          set -euo pipefail
-          if git worktree list --porcelain | grep -Fqx "worktree ${E07_CANDIDATE_DIR}" || [ -e "${E07_CANDIDATE_DIR}" ]; then
-            git worktree remove --force -- "${E07_CANDIDATE_DIR}" || echo "warning: could not remove retained Apple candidate worktree; next retry will use a new run/attempt path"
-          fi
-
   publish-go-only:
     # This is the only job that may write the go branch for go-only or a
     # declared native refresh. It is strictly downstream of all five real link

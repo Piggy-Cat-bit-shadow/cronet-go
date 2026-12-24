@@ -236,6 +236,9 @@ func publish() error {
 		if err != nil {
 			return fmt.Errorf("failed to create temp dir: %v", err)
 		}
+		if err := os.Remove(temporaryDirectory); err != nil {
+			return fmt.Errorf("prepare temporary worktree path: %v", err)
+		}
 	}
 	worktreeCreated := false
 	defer func() {
@@ -247,14 +250,8 @@ func publish() error {
 		}
 	}()
 
-	if retainedCandidateDirectory {
-		if err := addOwnedCandidateWorktree(projectRoot, temporaryDirectory); err != nil {
-			return fmt.Errorf("create staging worktree: %w", err)
-		}
-	} else {
-		if err := runPublishCommand(projectRoot, "git", "worktree", "add", temporaryDirectory, "HEAD"); err != nil {
-			return fmt.Errorf("create staging worktree: %w", err)
-		}
+	if err := addOwnedCandidateWorktree(projectRoot, temporaryDirectory); err != nil {
+		return fmt.Errorf("create staging worktree: %w", err)
 	}
 	worktreeCreated = true
 
