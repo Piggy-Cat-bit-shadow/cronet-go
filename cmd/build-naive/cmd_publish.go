@@ -29,6 +29,8 @@ var (
 	publishLinkReportDir           string
 	publishProducerEvidence        string
 	publishSeedUpgrade             bool
+	publishNativeChangeTargets     string
+	publishDryRun                  bool
 )
 
 // controlledPublishTargets is the only publish set this repository may relabel.
@@ -104,19 +106,28 @@ func init() {
 	commandPublish.Flags().StringVar(&publishLinkReportDir, "link-report-dir", "", "Directory of five successful link reports required before a real go-only publish writes any ref")
 	commandPublish.Flags().StringVar(&publishProducerEvidence, "producer-evidence", "", "JSON file containing the selected producer run and jobs fetched independently from GitHub Actions")
 	commandPublish.Flags().BoolVar(&publishSeedUpgrade, "seed-upgrade", false, "One-time legacy migration: accept freshly built current-run records with the same five payload bytes and no prior identity records")
+	commandPublish.Flags().StringVar(&publishNativeChangeTargets, "native-change-targets", "", "Optional normal native refresh declaration: comma-separated exact controlled targets whose native payloads must change; every other controlled native payload must stay byte-identical. Empty keeps the strict all-five-changed rule")
+	commandPublish.Flags().BoolVar(&publishDryRun, "dry-run", false, "Validate a declared normal native refresh and print its receipt in a disposable local worktree; never commits to a branch, creates staging/tag refs, or pushes; requires non-empty --native-change-targets and current-run evidence")
 	mainCommand.AddCommand(commandPublish)
 }
 
 func publish() {
 	log.Printf("Publishing to %s branch...", publishBranch)
-	if publishValidateOnly && !publishGoOnly {
-		log.Fatal("validate-only is only supported with go-only")
+	nativeChangeTargets, err := parseNativeChangeTargets(publishNativeChangeTargets)
+	if err != nil {
+		log.Fatalf("invalid --native-change-targets: %v", err)
 	}
-	if publishSeedUpgrade && (publishGoOnly || publishValidateOnly) {
-		log.Fatal("seed-upgrade is separate from go-only/validate-only and cannot reuse native artifacts")
+	if err := validatePublishOptionCombinations(publishGoOnly, publishValidateOnly, publishSeedUpgrade, publishDryRun, nativeChangeTargets); err != nil {
+		log.Fatalf("invalid publish options: %v", err)
 	}
 	if publishSeedUpgrade && (os.Getenv("NATIVE_IDENTITY_RUN_ID") == "" || os.Getenv("NATIVE_IDENTITY_RUN_ID") != os.Getenv("GITHUB_RUN_ID")) {
 		log.Fatal("seed-upgrade requires artifacts produced by the current GitHub run, not a historical reuse")
+	}
+	if len(nativeChangeTargets) > 0 {
+		if err := validateNativeChangeRunIdentity(os.Getenv("NATIVE_IDENTITY_RUN_ID"), os.Getenv("GITHUB_RUN_ID")); err != nil {
+			log.Fatalf("refusing declared native refresh: %v", err)
+		}
+		log.Printf("Declared native change targets: %s", strings.Join(nativeChangeTargets, " "))
 	}
 
 	mainCommit := strings.TrimSpace(runCommandOutput(projectRoot, "git", "rev-parse", "HEAD"))
@@ -163,10 +174,12 @@ func publish() {
 	}
 	if expectedPreviousTip != "" {
 		previousCommit := strings.TrimSpace(runCommandOutput(projectRoot, "git", "rev-parse", previousRef+"^{commit}"))
-		if previousCommit != expectedPreviousTip {
-			log.Fatalf("previous-ref %q is %s but origin/%s is %s; fetch/archive the actual published tip before publishing",
-				previousRef, previousCommit, publishBranch, expectedPreviousTip)
+		if err := validatePreviousPublishedTip(previousRef, previousCommit, publishBranch, expectedPreviousTip); err != nil {
+			log.Fatal(err)
 		}
+	}
+	if len(nativeChangeTargets) > 0 && expectedPreviousTip == "" {
+		log.Fatal("refusing declared native refresh: no previously published go tip is available for the required byte comparison")
 	}
 	if publishGoOnly {
 		if expectedPreviousTip == "" {
@@ -250,6 +263,8 @@ func publish() {
 	// The manifest names five artifacts, but only files that truly differ from
 	// the previous published tree are refreshed. Refuse any drift before a push.
 	refreshedTargets := changedLibraryTargetsFrom(temporaryDirectory, previousRef)
+	var nativePayloads []nativePayloadEvidence
+	nativeRefreshMode := ""
 	if publishGoOnly {
 		if len(refreshedTargets) != 0 {
 			log.Fatalf("refusing go-only publish: staged changes under lib targets %s; native libraries must stay at %s", strings.Join(refreshedTargets, ", "), previousRef)
@@ -265,11 +280,48 @@ func publish() {
 			if err := validateLegacySeedUpgradeEvidence(temporaryDirectory, previousRef, publishProducerEvidence, os.Getenv("NATIVE_IDENTITY_RUN_ID"), os.Getenv("GITHUB_RUN_ID")); err != nil {
 				log.Fatalf("refusing seed-upgrade: %v", err)
 			}
+			nativePayloads, err = observeNativeRefreshPayloads(temporaryDirectory, previousRef)
+			if err != nil {
+				log.Fatalf("refusing seed-upgrade: cannot build native generation receipt: %v", err)
+			}
+			nativeRefreshMode = nativeRefreshModeSeed
+		} else if len(nativeChangeTargets) > 0 {
+			nativePayloads, err = validateExplicitNativeRefreshEvidence(temporaryDirectory, previousRef, nativeChangeTargets,
+				os.Getenv("NATIVE_IDENTITY_RUN_ID"), os.Getenv("GITHUB_RUN_ID"), publishProducerEvidence)
+			if err != nil {
+				log.Fatalf("refusing declared native refresh: %v", err)
+			}
+			nativeRefreshMode = nativeRefreshModeExplicit
 		} else {
-			if err := validateNativeRefreshEvidence(temporaryDirectory, previousRef); err != nil {
+			nativePayloads, err = validateNativeRefreshEvidenceForTargets(temporaryDirectory, previousRef, nil)
+			if err != nil {
 				log.Fatalf("refusing publish: %v", err)
 			}
+			nativeRefreshMode = nativeRefreshModeFull
 		}
+	}
+
+	var generationReceipt nativeGenerationReceipt
+	if !publishGoOnly {
+		generationReceipt, err = buildNativeGenerationReceipt(temporaryDirectory, mainCommit, expectedPreviousTip,
+			nativeRefreshMode, nativeChangeTargets, nativePayloads)
+		if err != nil {
+			log.Fatalf("refusing publish: invalid native generation receipt: %v", err)
+		}
+		if publishDryRun {
+			raw, err := json.MarshalIndent(generationReceipt, "", "  ")
+			if err != nil {
+				log.Fatalf("refusing dry-run: cannot encode native generation receipt: %v", err)
+			}
+			log.Printf("DRY-RUN: declared native change set validated; no ref was changed\n%s", raw)
+			return
+		}
+		if err := writeNativeGenerationReceipt(temporaryDirectory, generationReceipt); err != nil {
+			log.Fatalf("refusing publish: cannot write native generation receipt: %v", err)
+		}
+		runCommand(temporaryDirectory, "git", "add", "-f", "-A")
+		log.Printf("Native generation receipt: %s (mode=%s; verified changed=%s; byte-identical=%s)", nativeGenerationReceiptPath,
+			generationReceipt.Mode, strings.Join(nativeChangeTargets, ","), strings.Join(generationReceipt.ByteIdenticalNativeTargets, ","))
 	}
 
 	commitMessage := fmt.Sprintf("Build from %s", mainCommit[:8])
@@ -277,6 +329,14 @@ func publish() {
 		commitMessage += "\n\nGo-only update: native libraries, include files and lib module versions unchanged from " + previousRef
 	} else if publishSeedUpgrade {
 		commitMessage += "\n\nIdentity-only legacy seed upgrade: five native payloads byte-identical to " + previousRef + " and observed-identity evidence added by a fresh completed producer run"
+	} else if len(nativeChangeTargets) > 0 {
+		commitMessage += "\n\nDeclared native change targets verified changed: " + strings.Join(nativeChangeTargets, ", ")
+		if len(generationReceipt.ByteIdenticalNativeTargets) > 0 {
+			commitMessage += "\nByte-identical native payloads retained from " + previousRef + ": " + strings.Join(generationReceipt.ByteIdenticalNativeTargets, ", ")
+		} else {
+			commitMessage += "\nNo controlled native payload was byte-identical to " + previousRef
+		}
+		commitMessage += "\nAll five controlled lib modules carry new current-run identity records; declaration recorded in " + nativeGenerationReceiptPath
 	} else if len(refreshedTargets) > 0 {
 		commitMessage += "\n\nRebuilt native libraries: " + strings.Join(refreshedTargets, ", ")
 	}
@@ -393,7 +453,11 @@ func publish() {
 		log.Printf("  lib submodules %s", libVersion)
 	}
 	log.Printf("  native targets: %s", strings.Join(allTargets, " "))
-	if len(refreshedTargets) > 0 {
+	if len(nativeChangeTargets) > 0 {
+		log.Printf("  declared native change targets verified changed: %s", strings.Join(nativeChangeTargets, " "))
+		log.Printf("  byte-identical native payloads retained: %s", strings.Join(generationReceipt.ByteIdenticalNativeTargets, " "))
+		log.Printf("  native generation receipt: %s (all five controlled lib modules refreshed with current-run identities)", nativeGenerationReceiptPath)
+	} else if len(refreshedTargets) > 0 {
 		log.Printf("  rebuilt in this run: %s", strings.Join(refreshedTargets, " "))
 	}
 }
@@ -820,6 +884,14 @@ func remoteBranchTip(directory, branch string) (string, error) {
 	return fields[0], nil
 }
 
+func validatePreviousPublishedTip(previousRef, previousCommit, publishBranch, expectedPreviousTip string) error {
+	if expectedPreviousTip != "" && previousCommit != expectedPreviousTip {
+		return fmt.Errorf("previous-ref %q is %s but origin/%s is %s; fetch/archive the actual published tip before publishing",
+			previousRef, previousCommit, publishBranch, expectedPreviousTip)
+	}
+	return nil
+}
+
 // pushPublishedTreeAfterValidation is the only writer of the consuming branch.
 // It runs the final validation callback first, re-reads the old remote tip,
 // and then performs one lease-protected push. If validation fails, is
@@ -1088,29 +1160,13 @@ func targetsFromGitPaths(output string) []string {
 	return targets
 }
 
-// validateNativeRefreshEvidence confirms that every target changed its actual
-// native payload, not only Go metadata such as go.mod or version constants.
-// Packaging can regenerate go.mod with a different root version even when an
-// old binary was accidentally supplied; that is not a refreshed AAR/library.
+// validateNativeRefreshEvidence is the default no-declaration rule: every
+// controlled target must change its actual native payload, not only Go metadata
+// such as go.mod or version constants. Explicit subset declarations use
+// validateExplicitNativeRefreshEvidence and are checked separately.
 func validateNativeRefreshEvidence(directory, previousRef string) error {
-	for _, target := range controlledPublishTargets {
-		nativePath, ok := controlledNativeFiles[target]
-		if !ok {
-			return fmt.Errorf("no native payload rule for controlled target %s", target)
-		}
-		command := exec.Command("git", "diff", "--cached", "--quiet", "--no-renames", previousRef, "--", nativePath)
-		command.Dir = directory
-		err := command.Run()
-		if err == nil {
-			return fmt.Errorf("target %s native payload %s is byte-identical to %s; metadata-only changes are not a refreshed artifact",
-				target, nativePath, previousRef)
-		}
-		exitErr, ok := err.(*exec.ExitError)
-		if !ok || exitErr.ExitCode() != 1 {
-			return fmt.Errorf("cannot compare native payload %s with %s: %v", nativePath, previousRef, err)
-		}
-	}
-	return nil
+	_, err := validateNativeRefreshEvidenceForTargets(directory, previousRef, nil)
+	return err
 }
 
 // controlledNativeInputPaths is kept as the descriptive name used by the

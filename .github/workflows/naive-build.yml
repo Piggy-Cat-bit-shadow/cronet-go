@@ -33,6 +33,15 @@ on:
         description: 'One-time legacy migration only: explicit normal build of all five targets from a wholly identity-less old go generation, accepting byte-identical payloads only when fresh completed Build steps prove an actual current-run producer. Never combines with reuse/go_only'
         type: boolean
         default: false
+      native_change_targets:
+        description: 'Optional normal native refresh declaration: comma-separated exact controlled targets whose native payloads must change. Every undeclared controlled payload must stay byte-identical to the published go tree. Empty keeps the original all-five-must-change rule. Requires a fresh current run and excludes seed_upgrade, reuse_run_id, go_only and validate_only.'
+        type: string
+        required: false
+        default: ''
+      dry_run:
+        description: 'Non-writing preview of a declared normal native refresh: requires non-empty native_change_targets, publish=false, profile=jiejiebox, no reuse_run_id and no seed_upgrade/go_only/validate_only. Validates and logs the receipt, but never commits, tags, or pushes.'
+        type: boolean
+        default: false
       macos_runner:
         description: 'macOS runner for the ARM64 Darwin/iOS jobs. Default macos-15 is GitHub-hosted; macos-15-intel is only a capacity fallback. cronet-mac is the explicit self-hosted ARM64 fallback and is allowed only for workflow_dispatch on refs/heads/main.'
         type: choice
@@ -109,6 +118,8 @@ jobs:
           INPUT_PUBLISH: ${{ inputs.publish }}
           INPUT_VALIDATE_ONLY: ${{ inputs.validate_only }}
           INPUT_SEED_UPGRADE: ${{ inputs.seed_upgrade }}
+          INPUT_NATIVE_CHANGE_TARGETS: ${{ inputs.native_change_targets }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_MACOS_RUNNER: ${{ inputs.macos_runner }}
           TRIGGER_EVENT: ${{ github.event_name }}
           TRIGGER_REF: ${{ github.ref }}
@@ -159,6 +170,44 @@ jobs:
           if [ "${INPUT_SEED_UPGRADE:-}" = "true" ]; then
             if [ "$profile" != "jiejiebox" ] || [ "${INPUT_PUBLISH:-}" != "true" ] || [ -n "${INPUT_REUSE_RUN_ID:-}" ] || [ "${INPUT_GO_ONLY:-}" = "true" ] || [ "${INPUT_VALIDATE_ONLY:-}" = "true" ]; then
               echo "seed_upgrade requires publish=true, profile=jiejiebox, no reuse_run_id, and neither go_only nor validate_only" >&2
+              exit 1
+            fi
+          fi
+          native_change_targets="${INPUT_NATIVE_CHANGE_TARGETS:-}"
+          if [ -n "$native_change_targets" ]; then
+            if [ "$profile" != "jiejiebox" ] || [ -n "${INPUT_REUSE_RUN_ID:-}" ] || [ "${INPUT_GO_ONLY:-}" = "true" ] || [ "${INPUT_VALIDATE_ONLY:-}" = "true" ] || [ "${INPUT_SEED_UPGRADE:-}" = "true" ]; then
+              echo "native_change_targets requires a fresh normal jiejiebox refresh and cannot combine with reuse_run_id, seed_upgrade, go_only, or validate_only" >&2
+              exit 1
+            fi
+            if { [ "${INPUT_PUBLISH:-}" != "true" ] && [ "${INPUT_DRY_RUN:-}" != "true" ]; } || { [ "${INPUT_PUBLISH:-}" = "true" ] && [ "${INPUT_DRY_RUN:-}" = "true" ]; }; then
+              echo "native_change_targets requires either publish=true or dry_run=true (dry_run is non-publishing)" >&2
+              exit 1
+            fi
+            case "$native_change_targets" in
+              ,*|*,|*,,*) echo "native_change_targets must be a comma-separated list without empty targets" >&2; exit 1 ;;
+            esac
+            normalized=""
+            IFS=',' read -r -a native_change_parts <<< "$native_change_targets"
+            for native_change_part in "${native_change_parts[@]}"; do
+              target="${native_change_part#"${native_change_part%%[![:space:]]*}"}"
+              target="${target%"${target##*[![:space:]]}"}"
+              if [ -z "$target" ]; then
+                echo "native_change_targets must contain at least one non-empty exact target name" >&2
+                exit 1
+              fi
+              case "$target" in
+                android_amd64|android_arm64|darwin_arm64|ios_arm64|windows_amd64) ;;
+                *) echo "unknown native_change_targets entry: $target" >&2; exit 1 ;;
+              esac
+              case ",$normalized," in
+                *",$target,"*) echo "duplicate native_change_targets entry: $target" >&2; exit 1 ;;
+              esac
+              normalized="${normalized:+$normalized,}$target"
+            done
+          fi
+          if [ "${INPUT_DRY_RUN:-}" = "true" ]; then
+            if [ -z "$native_change_targets" ] || [ "${INPUT_PUBLISH:-}" = "true" ] || [ "$profile" != "jiejiebox" ] || [ -n "${INPUT_REUSE_RUN_ID:-}" ] || [ "${INPUT_GO_ONLY:-}" = "true" ] || [ "${INPUT_VALIDATE_ONLY:-}" = "true" ] || [ "${INPUT_SEED_UPGRADE:-}" = "true" ]; then
+              echo "dry_run requires a non-empty native_change_targets declaration, profile=jiejiebox, publish=false, no reuse_run_id, and neither seed_upgrade, go_only nor validate_only" >&2
               exit 1
             fi
           fi
@@ -954,7 +1003,7 @@ jobs:
     if: |
       always() && !cancelled() && !contains(needs.*.result, 'failure')
       && github.event_name == 'workflow_dispatch'
-      && (inputs.publish || inputs.validate_only)
+      && (inputs.publish || inputs.validate_only || inputs.dry_run)
       && inputs.profile == 'jiejiebox'
       && !contains(github.event.head_commit.message, '[skip publish]')
     needs: [plan, linux, linux-musl, darwin, windows, android, integration-test]
@@ -1285,9 +1334,11 @@ jobs:
         run: bash scripts/ci/fetch-producer-evidence.sh "${PRODUCER_RUN_ID}" "${RUNNER_TEMP}/e07-producer-evidence.json"
 
       - name: Publish
-        if: inputs.publish || inputs.validate_only
+        if: inputs.publish || inputs.validate_only || inputs.dry_run
         env:
           NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id || github.run_id }}
+          NATIVE_CHANGE_TARGETS: ${{ inputs.native_change_targets }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
           if [ "${{ inputs.profile || 'main' }}" != "jiejiebox" ]; then
@@ -1307,6 +1358,12 @@ jobs:
           fi
           if [ "${{ inputs.seed_upgrade || 'false' }}" = "true" ]; then
             extra+=(--seed-upgrade)
+          fi
+          if [ -n "${NATIVE_CHANGE_TARGETS:-}" ]; then
+            extra+=(--native-change-targets "${NATIVE_CHANGE_TARGETS}")
+          fi
+          if [ "${DRY_RUN:-}" = "true" ]; then
+            extra+=(--dry-run)
           fi
           go run ./cmd/build-naive publish --branch "${TARGET_BRANCH}" "${extra[@]}"
 

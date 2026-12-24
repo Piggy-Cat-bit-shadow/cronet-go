@@ -96,11 +96,11 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 	for _, required := range []string{
 		"always() && !cancelled() && !contains(needs.*.result, 'failure')",
 		"&& github.event_name == 'workflow_dispatch'",
-		"&& (inputs.publish || inputs.validate_only)",
+		"&& (inputs.publish || inputs.validate_only || inputs.dry_run)",
 		"&& inputs.profile == 'jiejiebox'",
 		"&& !contains(github.event.head_commit.message, '[skip publish]')",
 		"if: inputs.publish",
-		"if: inputs.publish || inputs.validate_only",
+		"if: inputs.publish || inputs.validate_only || inputs.dry_run",
 		"NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id || github.run_id }}",
 		"--producer-evidence \"${RUNNER_TEMP}/e07-producer-evidence.json\"",
 		"scripts/ci/fetch-producer-evidence.sh",

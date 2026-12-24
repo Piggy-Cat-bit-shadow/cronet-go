@@ -90,6 +90,21 @@ JiejieBox 的 `RELEASE-WINDOWS.md` §1 受控流程（`cronet_native.policy = co
 
 非发布验证用显式 `validate_only=true`：必须同时有 `go_only=true`、`publish=false`、`profile=jiejiebox` 和
 非空 `reuse_run_id`。它走同一 preflight、候选回执和五个 Go link 检查，但不运行最终 writer，不提交、打 tag 或 push；不要用它替代真实发布授权。
+
+### 显式原生变化集刷新（普通 native refresh 的新世代路径）
+
+普通 native refresh（`publish=true` 且 `seed_upgrade=false`、`go_only=false`、`validate_only=false`）默认行为不变：
+没有声明时，五个受控 native payload 必须全部与已发布 `go` 树逐字节不同。工具链/SDK 变化真实地只改变部分平台时
+（例如本次 Mac 的 Xcode 27 使 `darwin_arm64`、`ios_arm64` 改变，而 Android×2 与 Windows 字节不变），
+可由受信 `workflow_dispatch` 的 `native_change_targets`（CLI `publish --native-change-targets`）显式声明精确变化集：
+
+- 值是以逗号分隔的受控目录名，只接受 `android_amd64`、`android_arm64`、`darwin_arm64`、`ios_arm64`、`windows_amd64` 的非空子集；逗号周边空白忽略，解析后按名称规范化排序。重复、空项、仅空白、未知名称均拒绝。默认空值/未传等价于旧全量规则，不是“零变化”授权；显式集合没有 Darwin/iOS 特例，未来任何合法受控子集都走同一规则。
+- 声明集合内每个目标的实际新 payload（`libcronet.a` / `libcronet.dll`）必须与上一 published `go` 字节不同；集合外每个受控目标必须逐字节相同。声明了却没变、没声明却变化都拒绝；实际变化集合必须与声明集合精确相等。
+- 即使部分 payload 字节相同，仍必须有当前 run 同一 attempt 的五目标真实生产证据：五个 producer job 成功、对应 `Build` step `completed/success`（缓存命中导致 `Build` skipped 不接受）、五份当前 run 的新 identity 记录与完整 artifact manifest/哈希检查。仍复制五个完整新打包的 lib 目录；原有产物架构/文件完整性检查、producer 测试、公共头文件与生成的 Go binding 内容，以及 exact-five module version mapping 校验均保留。五个受控 lib 模块因携带新 identity/元数据均获得新 pseudo-version，其余 24 个 lib 沿用旧版本。未声明目标的 native payload 字节不变，不代表其 lib 模块版本不变。
+- 该声明仅用于普通 fresh native refresh：要求 `profile=jiejiebox`、无 `reuse_run_id`，与 `seed_upgrade`、`go_only`、`validate_only` 互斥；现有 `seed_upgrade` 仍只接受五个全同，未声明的普通发布仍要求五个全变，`go_only` 及其只读 `validate_only` 规则不变且不能携带该声明。历史复用/混 attempt 的证据不能用于该路径。
+- 审计记录持久写入 `all/native-generation.json`（`schema_version: 1`）。字段：`mode`（`declared-native-change-set` / `full-native-refresh` / `legacy-seed-upgrade`）、`source_commit`、`previous_go_commit`、`producer_run_id`、`producer_run_attempt`、规范化 `declared_native_change_targets`、`byte_identical_native_targets`、以及逐目标 `native_payloads`（`target`、`path`、`bytes`、`sha256`、`previous_bytes`、`previous_sha256`、`changed`）。显式发布的 commit message 与日志也记录已验证变化集和保留不变的 payload。`go_only` 不重写该文件；它恢复并保留整个 `all` 树，因此后续 root-only Go 发布继续携带最近一次原生世代 receipt。失败/被拒的发布不会留下 receipt 或修改 refs。
+- 只读预览用 `dry_run=true`（仅手动，`publish=false`）配合非空 `native_change_targets`：跑同一 manifest、identity/API 证据和新旧字节验证，在临时本地 worktree 中打印相同 receipt JSON，但不提交到任何分支、不创建 staging/tag ref、不 push，也不改 `go`。它要求 `profile=jiejiebox`、无 `reuse_run_id`、非 `seed_upgrade`/`go_only`/`validate_only`，且不能与 `publish=true` 同时使用。真实发布仍由原有 previous-tip 核对、最终 validation 和 force-with-lease single-writer 路径保护。
+
 自动 push/PR 只有在权威 native source 或 producer recipe digest 变化时才运行native jobs（dispatch 仍按显式要求），
 `cancel-in-progress: false`，手工 publish 仍只能由 jiejiebox dispatch 触发。native 未变但 Go 文件或 Go module 文件变化的普通
 push/PR 运行轻量 `go-only-check`：purego compile-only 全部包/测试、builder/workflow tests 与不需 native engine 的 Go contract tests；
