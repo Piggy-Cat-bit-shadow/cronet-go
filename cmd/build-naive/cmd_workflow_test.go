@@ -198,6 +198,20 @@ func TestNativeLinkScriptRequiresCandidateAndNeverRunsNativeTools(t *testing.T) 
 		"go test -mod=mod -tags with_purego -c",
 		"go test -mod=mod -c",
 		"go build -mod=mod -buildmode=c-archive",
+		"//export e07CronetLinkProbe",
+		"cronet.NewEngine()",
+		"engine.Destroy()",
+		`#include "smoke.h"`,
+		"e07CronetLinkProbe();",
+		"go list -mod=mod -deps -json",
+		`"CgoLDFLAGS"`,
+		"xcrun --sdk iphoneos --show-sdk-path",
+		"xcrun --sdk iphoneos clang",
+		"-target arm64-apple-ios15.0",
+		"-Wl,-undefined,error",
+		`"${work}/smoke-consumer"`,
+		`"${native_archive}"`,
+		`-lobjc -lc++`,
 		"\"status\": \"linked\"",
 		"link-${target}.json",
 	} {
@@ -208,6 +222,21 @@ func TestNativeLinkScriptRequiresCandidateAndNeverRunsNativeTools(t *testing.T) 
 	for _, forbidden := range []string{"get-clang.sh", "ninja -C", "gn gen"} {
 		if strings.Contains(text, forbidden) {
 			t.Errorf("Go link helper must not invoke native build command %q", forbidden)
+		}
+	}
+	archiveBuild := strings.Index(text, "go build -mod=mod -buildmode=c-archive")
+	finalLink := strings.Index(text, "xcrun --sdk iphoneos clang")
+	reportWrite := strings.Index(text, `mkdir -p "${report_dir}"`)
+	reportStatus := strings.Index(text, `"status": "linked"`)
+	if archiveBuild < 0 || finalLink <= archiveBuild {
+		t.Error("iOS helper must build the c-archive before invoking the final iphoneos consumer link")
+	}
+	if finalLink < 0 || reportWrite <= finalLink || reportStatus <= finalLink {
+		t.Error("iOS success report must be written only after the final iphoneos consumer link succeeds")
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, "xcrun --sdk iphoneos clang") && strings.Contains(line, "||") {
+			t.Errorf("final ios link failure must not be ignored: %s", line)
 		}
 	}
 }

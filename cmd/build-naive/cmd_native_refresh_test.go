@@ -590,6 +590,9 @@ func TestDeclaredNativeRefreshWorkflowSchemaIsExplicitAndDryRunNonWriting(t *tes
 		`extra+=(--native-change-targets "${NATIVE_CHANGE_TARGETS}")`,
 		`extra+=(--dry-run --candidate-dir "${RUNNER_TEMP}/e07-candidate")`,
 		`extra+=(--candidate-identity-output "${RUNNER_TEMP}/e07-candidate-identity.json")`,
+		"Upload Ubuntu-frozen native refresh candidate identity",
+		"name: e07-native-refresh-candidate-identity",
+		"path: ${{ runner.temp }}/e07-candidate-identity.json",
 		"if: inputs.go_only || inputs.native_change_targets != ''",
 		"Upload the validated artifact manifest for cross-platform checks",
 		"Check candidate Go link/ABI for Android",
@@ -613,17 +616,34 @@ func TestDeclaredNativeRefreshWorkflowSchemaIsExplicitAndDryRunNonWriting(t *tes
 		"&& (inputs.go_only || inputs.native_change_targets != '')",
 		"needs.publish.result == 'success'",
 		"run-id: ${{ inputs.reuse_run_id || github.run_id }}",
+		"Download Ubuntu-frozen native refresh candidate identity",
+		"name: e07-native-refresh-candidate-identity",
+		"Pin declared refresh to Ubuntu-frozen previous go SHA",
+		"previous_go_commit",
+		"actual_tip",
+		"EXPECTED_PREVIOUS_GO_COMMIT=${expected_previous}",
+		`--previous-ref "${EXPECTED_PREVIOUS_GO_COMMIT}"`,
 		"Validate and materialize the go-only candidate",
 		"Validate and materialize the declared native refresh candidate",
 		`--native-change-targets "${NATIVE_CHANGE_TARGETS}"`,
 		`--dry-run --candidate-dir "${RUNNER_TEMP}/e07-candidate"`,
 		`--candidate-identity-output "${RUNNER_TEMP}/e07-candidate-identity.json"`,
+		"Require Apple candidate to match Ubuntu-frozen candidate",
+		"refusing mixed-candidate link reports",
+		"Download Ubuntu link reports for frozen-candidate verification",
+		"Verify all five link reports name the Ubuntu-frozen candidate",
+		`--dry-run --link-report-dir "${verify_dir}"`,
 		"check-native-link.sh darwin_arm64 darwin arm64 test",
 		"check-native-link.sh ios_arm64 ios arm64 ios-c-archive",
 	} {
 		if !strings.Contains(appleJob, required) {
 			t.Errorf("Apple validation job missing declared native refresh link-gate wiring %q", required)
 		}
+	}
+	if pin, materialize, verify := strings.Index(appleJob, "Pin declared refresh to Ubuntu-frozen previous go SHA"),
+		strings.Index(appleJob, "Validate and materialize the declared native refresh candidate"),
+		strings.Index(appleJob, "Verify all five link reports name the Ubuntu-frozen candidate"); pin < 0 || materialize <= pin || verify <= materialize {
+		t.Error("Apple job must pin the Ubuntu-frozen baseline before materializing and verify all five reports afterward")
 	}
 	writerJob := workflowJobText(t, workflow, "publish-go-only")
 	for _, required := range []string{

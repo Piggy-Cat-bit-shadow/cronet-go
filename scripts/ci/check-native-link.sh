@@ -12,6 +12,8 @@ cc="${5:-}"
 candidate="${NATIVE_CANDIDATE_DIR:?NATIVE_CANDIDATE_DIR must name the validate-only candidate}"
 report_dir="${NATIVE_LINK_REPORT_DIR:?NATIVE_LINK_REPORT_DIR must name the per-target receipt directory}"
 identity_file="${NATIVE_CANDIDATE_IDENTITY_FILE:?NATIVE_CANDIDATE_IDENTITY_FILE must name the candidate identity}"
+# A failed or interrupted rerun must not leave an older success receipt behind.
+rm -f "${report_dir}/link-${target}.json"
 
 test -d "${candidate}/lib/${target}" || {
   echo "FAIL: candidate has no lib/${target}" >&2
@@ -42,10 +44,21 @@ if [ "${mode}" = "ios-c-archive" ]; then
   cat > "${work}/main.go" <<'EOF'
 package main
 
+/*
+#include <stdlib.h>
+*/
+import "C"
+
 import (
-	_ "github.com/sagernet/cronet-go"
+	cronet "github.com/sagernet/cronet-go"
 	_ "github.com/sagernet/cronet-go/lib/ios_arm64"
 )
+
+//export e07CronetLinkProbe
+func e07CronetLinkProbe() {
+	engine := cronet.NewEngine()
+	engine.Destroy()
+}
 
 func main() {}
 EOF
@@ -77,6 +90,80 @@ case "${mode}" in
     ;;
   ios-c-archive)
     CGO_ENABLED=1 go build -mod=mod -buildmode=c-archive -o "${work}/smoke.a" .
+    if [ "${goos}" != "ios" ] || [ "${goarch}" != "arm64" ]; then
+      echo "FAIL: ios-c-archive mode is defined only for ios/arm64, got ${goos}/${goarch}" >&2
+      exit 2
+    fi
+    cat > "${work}/consumer.c" <<'EOF'
+#include "smoke.h"
+
+int main(void) {
+	e07CronetLinkProbe();
+	return 0;
+}
+EOF
+    native_archive="$(cd "${candidate}" && pwd -P)/lib/${target}/libcronet.a"
+    test -f "${native_archive}" || {
+      echo "FAIL: candidate native archive ${native_archive} is missing" >&2
+      exit 1
+    }
+    # The c-archive can be produced even when native archives still contain
+    # unresolved references. Collect the exact cgo linker flags for this
+    # module graph and actually link the minimal C consumer under the real
+    # iphoneos SDK. Only a successful final executable link reaches the report
+    # writing below.
+    GOOS="${goos}" GOARCH="${goarch}" CGO_ENABLED=1 go list -mod=mod -deps -json . > "${work}/packages.json"
+    python3 - "${work}/packages.json" "${work}/cgo-ldflags.nul" <<'PY'
+import json
+import shlex
+import sys
+
+raw = open(sys.argv[1], encoding="utf-8").read()
+decoder = json.JSONDecoder()
+offset = 0
+flags = []
+while offset < len(raw):
+    while offset < len(raw) and raw[offset].isspace():
+        offset += 1
+    if offset >= len(raw):
+        break
+    package, offset = decoder.raw_decode(raw, offset)
+    for entry in package.get("CgoLDFLAGS") or []:
+        flags.extend(shlex.split(entry))
+for flag in flags:
+    if "\x00" in flag or "${" in flag:
+        raise SystemExit("invalid/unexpanded cgo linker flag: %r" % flag)
+with open(sys.argv[2], "wb") as handle:
+    for flag in flags:
+        handle.write(flag.encode("utf-8") + b"\x00")
+print("collected %d cgo linker flags for final iphoneos consumer link" % len(flags))
+PY
+    cgo_ldflags=()
+    while IFS= read -r -d '' flag; do
+      cgo_ldflags+=("${flag}")
+    done < "${work}/cgo-ldflags.nul"
+    if [ "${#cgo_ldflags[@]}" -eq 0 ]; then
+      echo "FAIL: no cgo linker flags were found for the final ios consumer link" >&2
+      exit 1
+    fi
+    sdk_path="$(xcrun --sdk iphoneos --show-sdk-path)"
+    test -d "${sdk_path}" || {
+      echo "FAIL: xcrun returned no iphoneos SDK path (${sdk_path})" >&2
+      exit 1
+    }
+    # Undefined native references must fail the final executable link. The
+    # consumer calls the exported Go wrapper, which calls Cronet native C API.
+    xcrun --sdk iphoneos clang \
+      -target arm64-apple-ios15.0 -miphoneos-version-min=15.0 \
+      -isysroot "${sdk_path}" -I "${work}" \
+      -o "${work}/smoke-consumer" \
+      "${work}/consumer.c" "${work}/smoke.a" "${native_archive}" \
+      "${cgo_ldflags[@]}" -lobjc -lc++ -Wl,-undefined,error
+    test -s "${work}/smoke-consumer" || {
+      echo "FAIL: final iphoneos consumer executable was not produced" >&2
+      exit 1
+    }
+    echo "PASS: final iphoneos consumer linked (e07CronetLinkProbe -> Cronet native symbol)"
     ;;
   *)
     echo "FAIL: unknown link-check mode ${mode}" >&2

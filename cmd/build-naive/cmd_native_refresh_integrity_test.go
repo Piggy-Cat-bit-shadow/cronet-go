@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -374,6 +375,51 @@ func TestDeclaredNativeRefreshCandidateBindsLinkReportsToStagedTree(t *testing.T
 	requireNativeRefreshError(t, err, "belongs to candidate")
 }
 
+func TestDryRunMixedUbuntuAppleReportsAfterGoTipDriftAreRejected(t *testing.T) {
+	directory, _, sourceCommit, previousCommit, _ := setupNativeRefreshLinkCandidateFixture(t)
+	declared := []string{"darwin_arm64", "ios_arm64"}
+	ubuntuCandidate, err := nativeRefreshCandidateIdentityAt(directory, sourceCommit, previousCommit, declared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate Apple independently observing a moved go tip (and therefore a
+	// different previous_go_commit / staged candidate identity) between jobs.
+	driftedAppleCandidate := ubuntuCandidate
+	driftedAppleCandidate.PreviousGoCommit = strings.Repeat("d", 40)
+	driftedAppleCandidate.StagedTreeOID = strings.Repeat("e", 40)
+	driftedAppleDigest, err := nativeRefreshCandidateDigest(driftedAppleCandidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if driftedAppleDigest == ubuntuCandidate.CandidateSHA256 {
+		t.Fatal("test setup did not produce a distinct drifted candidate")
+	}
+	driftedAppleCandidate.CandidateSHA256 = driftedAppleDigest
+
+	reports := t.TempDir()
+	// Ubuntu reports three targets for the initially frozen candidate.
+	writeLinkReportsForCandidateSHA(t, reports, ubuntuCandidate.CandidateSHA256)
+	// Apple reports its two targets for the independently drifted candidate.
+	for _, target := range []string{"darwin_arm64", "ios_arm64"} {
+		path := filepath.Join(reports, "link-"+target+".json")
+		report, err := readNativeLinkReport(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report.CandidateSHA256 = driftedAppleDigest
+		raw, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, path, string(append(raw, '\n')))
+	}
+	// The dry-run report check (same validator used by --dry-run
+	// --link-report-dir in the Apple job) requires all five reports to name
+	// the one frozen candidate; mixed Ubuntu/Apple results cannot all succeed.
+	err = validateDeclaredNativeRefreshLinkReports(reports, directory, sourceCommit, previousCommit, declared)
+	requireNativeRefreshError(t, err, "darwin_arm64", "belongs to candidate", ubuntuCandidate.CandidateSHA256)
+}
+
 func TestPublishedArchiveTagIsAtomicWithFinalGoUpdate(t *testing.T) {
 	t.Run("success creates archive and advances go together", func(t *testing.T) {
 		work, oldTip, finalTip := setupAtomicPublishRemote(t)
@@ -457,7 +503,7 @@ func TestDisposableStagingRefIsCleanedAfterBodyErrorAndSuccess(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			work, _, _ := setupAtomicPublishRemote(t)
 			branch := "publish-staging-cleanup-" + strings.ReplaceAll(testCase.name, " ", "-")
-			err := withPublishedStagingRef(work, work, branch, func() error {
+			bodyErr, cleanupErr := withPublishedStagingRef(work, work, branch, func() error {
 				tip, err := remoteBranchTip(work, branch)
 				if err != nil {
 					return err
@@ -467,11 +513,14 @@ func TestDisposableStagingRefIsCleanedAfterBodyErrorAndSuccess(t *testing.T) {
 				}
 				return testCase.bodyErr
 			})
-			if testCase.bodyErr != nil && !errors.Is(err, testCase.bodyErr) {
-				t.Fatalf("body error not preserved: got %v want wrapping %v", err, testCase.bodyErr)
+			if cleanupErr != nil {
+				t.Fatalf("staging ref cleanup failed: %v", cleanupErr)
 			}
-			if testCase.bodyErr == nil && err != nil {
-				t.Fatalf("successful staged body rejected: %v", err)
+			if testCase.bodyErr != nil && !errors.Is(bodyErr, testCase.bodyErr) {
+				t.Fatalf("body error not preserved: got %v want wrapping %v", bodyErr, testCase.bodyErr)
+			}
+			if testCase.bodyErr == nil && bodyErr != nil {
+				t.Fatalf("successful staged body rejected: %v", bodyErr)
 			}
 			tip, err := remoteBranchTip(work, branch)
 			if err != nil {
@@ -481,6 +530,53 @@ func TestDisposableStagingRefIsCleanedAfterBodyErrorAndSuccess(t *testing.T) {
 				t.Fatalf("staging ref %s survived after body returned: %s", branch, tip)
 			}
 		})
+	}
+}
+
+func TestSuccessfulPublicationReportsCleanupPendingWithoutFailing(t *testing.T) {
+	publishedCommit := strings.Repeat("a", 40)
+	const pendingBranch = "publish-staging-cleanup-pending"
+	const archiveTag = "archive/go-previous-0123456789ab"
+	summaryPath := filepath.Join(t.TempDir(), "step-summary.md")
+	t.Setenv("GITHUB_STEP_SUMMARY", summaryPath)
+	cleanupErr := errors.New("remote helper denied ref deletion after 3 attempts")
+	err := finishStagingPublication("go", publishedCommit, archiveTag, pendingBranch, nil, cleanupErr)
+	if err != nil {
+		t.Fatalf("published go/archive with only staging cleanup failure must be a non-fatal status, got error: %v", err)
+	}
+	summary, readErr := os.ReadFile(summaryPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	for _, required := range []string{
+		"Published with staging cleanup pending",
+		publishedCommit,
+		"refs/heads/" + pendingBranch,
+		archiveTag,
+		"published successfully",
+		"Do not retry the publication as unpublished",
+	} {
+		if !strings.Contains(string(summary), required) {
+			t.Errorf("cleanup-pending summary missing %q:\n%s", required, summary)
+		}
+	}
+}
+
+func TestFailedPublicationCleanupPendingIsStillFatalAndSpecific(t *testing.T) {
+	t.Setenv("GITHUB_STEP_SUMMARY", filepath.Join(t.TempDir(), "step-summary.md"))
+	bodyErr := errors.New("simulated final push lease failure")
+	cleanupErr := errors.New("staging deletion denied")
+	err := finishStagingPublication("go", "", "", "publish-staging-failed-run", bodyErr, cleanupErr)
+	if err == nil {
+		t.Fatal("unpublished failure with pending cleanup must remain fatal")
+	}
+	for _, want := range []error{bodyErr, cleanupErr} {
+		if !errors.Is(err, want) {
+			t.Errorf("combined failure does not preserve %v: %v", want, err)
+		}
+	}
+	if !strings.Contains(err.Error(), "failed before a confirmed update") || !strings.Contains(err.Error(), "refs/heads/publish-staging-failed-run") {
+		t.Errorf("combined failure lacks not-published/staging context: %v", err)
 	}
 }
 
@@ -505,4 +601,157 @@ func TestPublisherErrorReturnPathKeepsDeferredStagingCleanup(t *testing.T) {
 	if !strings.Contains(body, "pushPublishedTreeWithArchiveAfterValidation(") {
 		t.Error("publish does not use the atomic archive+go final push")
 	}
+}
+
+func TestIOSLinkScriptWritesSuccessReportOnlyAfterFinalLinkSucceeds(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-tool simulation requires a Unix-like bash; the real iphoneos link must be run on macOS")
+	}
+	scriptPath, err := filepath.Abs(filepath.Join("..", "..", "scripts", "ci", "check-native-link.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	fakeBin := filepath.Join(work, "bin")
+	t.Setenv("FAKE_IOS_SDK_PATH", filepath.Join(work, "iPhoneOS.sdk"))
+	if err := os.MkdirAll(filepath.Join(os.Getenv("FAKE_IOS_SDK_PATH"), "usr", "lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const fakeGo = `#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "build" ]; then
+  out=""
+  shift
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-o" ]; then shift; out="$1"; fi
+    shift
+  done
+  [ -n "$out" ] || { echo "fake-go: missing -o" >&2; exit 2; }
+  printf 'fake c archive\n' > "$out"
+  printf 'extern void e07CronetLinkProbe(void);\n' > "${out%.a}.h"
+  exit 0
+fi
+if [ "${1:-}" = "list" ]; then
+  printf '%s\n' '{"ImportPath":"fake/ios","CgoLDFLAGS":["-framework Foundation","-lresolv","-framework CoreFoundation"]}'
+  exit 0
+fi
+echo "fake-go: unexpected arguments: $*" >&2
+exit 2
+`
+	const fakeXcrun = `#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "--sdk" ] && [ "${2:-}" = "iphoneos" ] && [ "${3:-}" = "--show-sdk-path" ]; then
+  printf '%s\n' "$FAKE_IOS_SDK_PATH"
+  exit 0
+fi
+if [ "${1:-}" = "--sdk" ] && [ "${2:-}" = "iphoneos" ] && [ "${3:-}" = "clang" ]; then
+  if [ -n "${FAKE_IOS_LINK_ARGS_FILE:-}" ]; then printf '%s\n' "$@" > "$FAKE_IOS_LINK_ARGS_FILE"; fi
+  if [ "${FAKE_IOS_LINK_FAILURE:-}" = "undefined-symbol" ]; then
+    echo "Undefined symbols for architecture arm64:" >&2
+    echo '  "_Cronet_Engine_Create", referenced from e07CronetLinkProbe' >&2
+    exit 1
+  fi
+  shift 3
+  out=""
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-o" ]; then shift; out="$1"; fi
+    shift
+  done
+  test -n "$out" || exit 2
+  printf 'fake linked iphoneos executable\n' > "$out"
+  chmod +x "$out"
+  exit 0
+fi
+echo "fake-xcrun: unexpected arguments: $*" >&2
+exit 2
+`
+	for name, contents := range map[string]string{"go": fakeGo, "xcrun": fakeXcrun} {
+		path := filepath.Join(fakeBin, name)
+		if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	candidate := filepath.Join(work, "candidate")
+	if err := os.MkdirAll(filepath.Join(candidate, "lib", "ios_arm64"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nativeArchive := filepath.Join(candidate, "lib", "ios_arm64", "libcronet.a")
+	if err := os.WriteFile(nativeArchive, []byte("fake native archive\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resolvedNativeArchive, err := filepath.EvalSymlinks(nativeArchive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := filepath.Join(work, "candidate-identity.json")
+	candidateSHA := strings.Repeat("c", 64)
+	if err := os.WriteFile(identity, []byte(`{"candidate_sha256":"`+candidateSHA+`"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(reports string, extraEnv ...string) ([]byte, error) {
+		command := exec.Command("bash", scriptPath, "ios_arm64", "ios", "arm64", "ios-c-archive")
+		command.Env = append(os.Environ(),
+			"PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"NATIVE_CANDIDATE_DIR="+candidate,
+			"NATIVE_CANDIDATE_IDENTITY_FILE="+identity,
+			"NATIVE_LINK_REPORT_DIR="+reports,
+		)
+		command.Env = append(command.Env, extraEnv...)
+		return command.CombinedOutput()
+	}
+	t.Run("undefined native symbol fails and leaves no success report", func(t *testing.T) {
+		reports := filepath.Join(work, "reports-failed")
+		argsFile := filepath.Join(work, "link-args-failed.txt")
+		output, err := run(reports,
+			"FAKE_IOS_LINK_FAILURE=undefined-symbol",
+			"FAKE_IOS_LINK_ARGS_FILE="+argsFile,
+		)
+		if err == nil {
+			t.Fatalf("missing native symbol was accepted:\n%s", output)
+		}
+		if !strings.Contains(string(output), "Undefined symbols") {
+			t.Errorf("simulated linker failure was not reached/reported:\n%s", output)
+		}
+		if _, err := os.Stat(filepath.Join(reports, "link-ios_arm64.json")); !os.IsNotExist(err) {
+			t.Fatalf("failed final iOS link produced a success report (stat err=%v)", err)
+		}
+		args, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		argsText := string(args)
+		for _, required := range []string{
+			"-target\narm64-apple-ios15.0\n",
+			"-miphoneos-version-min=15.0\n",
+			"-Wl,-undefined,error\n",
+			"-isysroot\n",
+			"-framework\nFoundation\n",
+			"-lresolv\n",
+			resolvedNativeArchive + "\n",
+		} {
+			if !strings.Contains(argsText, required) {
+				t.Errorf("final clang arguments missing %q:\n%s", required, argsText)
+			}
+		}
+		if !strings.Contains(argsText, "smoke-consumer\n") || !strings.Contains(argsText, "consumer.c\n") || !strings.Contains(argsText, "smoke.a\n") {
+			t.Errorf("final clang command did not consume generated archive + C consumer:\n%s", argsText)
+		}
+	})
+	t.Run("successful final iphoneos link writes bound report", func(t *testing.T) {
+		reports := filepath.Join(work, "reports-success")
+		output, err := run(reports)
+		if err != nil {
+			t.Fatalf("successful simulated final link rejected: %v\n%s", err, output)
+		}
+		report, err := readNativeLinkReport(filepath.Join(reports, "link-ios_arm64.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.Status != "linked" || report.Target != "ios_arm64" || report.Mode != "ios-c-archive" || report.CandidateSHA256 != candidateSHA {
+			t.Errorf("unexpected report after successful final link: %+v", report)
+		}
+	})
 }

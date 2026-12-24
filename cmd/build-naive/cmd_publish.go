@@ -378,6 +378,11 @@ func publish() error {
 					return fmt.Errorf("refusing dry-run: cannot write native refresh candidate identity receipt: %v", err)
 				}
 			}
+			if strings.TrimSpace(publishLinkReportDir) != "" {
+				if err := validateDeclaredNativeRefreshLinkReports(publishLinkReportDir, temporaryDirectory, mainCommit, baselineCommit, nativeChangeTargets); err != nil {
+					return fmt.Errorf("refusing dry-run: link reports do not all prove the same frozen candidate: %v", err)
+				}
+			}
 			keepCandidateDirectory = strings.TrimSpace(publishCandidateDir) != ""
 			raw, err := json.MarshalIndent(generationReceipt, "", "  ")
 			if err != nil {
@@ -472,7 +477,8 @@ func publish() error {
 	// in the closure returns an error so its deferred cleanup always runs; no
 	// helper on this path calls os.Exit/log.Fatal.
 	stagingBranch := "publish-staging-" + firstCommit[:12]
-	if err := withPublishedStagingRef(projectRoot, temporaryDirectory, stagingBranch, func() error {
+	publishedCommit := ""
+	bodyErr, cleanupErr := withPublishedStagingRef(projectRoot, temporaryDirectory, stagingBranch, func() error {
 		// The root module does carry tags, so its pseudo-version has to be built on the highest tag that is
 		// reachable from the commit. v0.0.0-<time>-<sha> is not that version: it sorts *below* the
 		// v0.0.1-<chromium>-<n>.0.<time>-<sha> pin a consumer already holds, and a module graph that mixes
@@ -559,6 +565,7 @@ func publish() error {
 		if err != nil {
 			return fmt.Errorf("refusing publish: %w", err)
 		}
+		publishedCommit = secondCommit
 
 		log.Printf("Published %s branch at %s", publishBranch, secondCommit)
 		log.Printf("  root module %s", publishedVersion)
@@ -576,10 +583,8 @@ func publish() error {
 			log.Printf("  rebuilt in this run: %s", strings.Join(refreshedTargets, " "))
 		}
 		return nil
-	}); err != nil {
-		return err
-	}
-	return nil
+	})
+	return finishStagingPublication(publishBranch, publishedCommit, archiveTag, stagingBranch, bodyErr, cleanupErr)
 }
 
 // parsePublishTargets reads the explicit list of lib directories refreshed by this publish.
@@ -1071,22 +1076,67 @@ func deletePublishedStagingRef(directory, stagingBranch string) error {
 // via defer on every body error. The publication body uses error-returning
 // helpers exclusively (never log.Fatal/os.Exit), so deferred cleanup always
 // runs on validation, generation, git, or final-push failure.
-func withPublishedStagingRef(projectRoot, workingDirectory, stagingBranch string, body func() error) (returnErr error) {
+func withPublishedStagingRef(projectRoot, workingDirectory, stagingBranch string, body func() error) (bodyErr, cleanupErr error) {
 	if err := runPublishCommand(workingDirectory, "git", "push", "--force", "origin", "HEAD:refs/heads/"+stagingBranch); err != nil {
-		return fmt.Errorf("push disposable staging ref %s: %w", stagingBranch, err)
+		return fmt.Errorf("push disposable staging ref %s: %w", stagingBranch, err), nil
 	}
 	defer func() {
-		if cleanupErr := deletePublishedStagingRef(projectRoot, stagingBranch); cleanupErr != nil {
-			if returnErr == nil {
-				returnErr = cleanupErr
-			} else {
-				returnErr = errors.Join(returnErr, cleanupErr)
-			}
+		cleanupErr = deletePublishedStagingRef(projectRoot, stagingBranch)
+		if cleanupErr != nil {
 			return
 		}
 		log.Printf("cleaned up disposable staging ref %s", stagingBranch)
 	}()
-	return body()
+	bodyErr = body()
+	return bodyErr, cleanupErr
+}
+
+// finishStagingPublication reconciles the publication result with deferred
+// staging-ref cleanup. Once the final atomic push succeeded, the go branch and
+// archive tag are published facts: exhausted cleanup retries are reported with
+// the published SHA and pending ref as a non-fatal status, never as a failed
+// unpublished run that should be retried. Pre-publication failures remain
+// errors and include any pending cleanup ref.
+func finishStagingPublication(publishBranch, publishedCommit, archiveTag, stagingBranch string, bodyErr, cleanupErr error) error {
+	pendingRef := "refs/heads/" + stagingBranch
+	if cleanupErr == nil {
+		return bodyErr
+	}
+	if bodyErr != nil {
+		return errors.Join(
+			fmt.Errorf("publishing staged tree failed before a confirmed update: %w", bodyErr),
+			fmt.Errorf("staging cleanup pending for %s: %w", pendingRef, cleanupErr),
+		)
+	}
+	status := fmt.Sprintf("status=published_with_cleanup_pending branch=%s published_commit=%s pending_staging_ref=%s cleanup_error=%v",
+		publishBranch, publishedCommit, pendingRef, cleanupErr)
+	if archiveTag != "" {
+		status += " archive_tag=" + archiveTag
+	}
+	log.Printf("PUBLISH RESULT (successful, cleanup pending): %s", status)
+	log.Printf("WARNING: go branch %s was published at %s; staging ref %s is still pending deletion after retries. Do NOT retry this publication as if it failed; clean up only the pending ref separately.",
+		publishBranch, publishedCommit, pendingRef)
+	if summaryPath := os.Getenv("GITHUB_STEP_SUMMARY"); summaryPath != "" {
+		summary := fmt.Sprintf("### Published with staging cleanup pending\n\n- `go` branch: `%s`\n- Published commit: `%s`\n- Pending ref: `%s`\n- Cleanup error: `%v`\n\n**The go branch%s was published successfully. Do not retry the publication as unpublished; delete only the pending staging ref separately.**\n\n",
+			publishBranch, publishedCommit, pendingRef, cleanupErr, func() string {
+				if archiveTag != "" {
+					return " and archive tag `" + archiveTag + "`"
+				}
+				return ""
+			}())
+		summaryFile, err := os.OpenFile(summaryPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			log.Printf("warning: could not open GITHUB_STEP_SUMMARY for published-with-cleanup-pending status: %v", err)
+		} else {
+			if _, err := summaryFile.WriteString(summary); err != nil {
+				log.Printf("warning: could not write published-with-cleanup-pending status to GITHUB_STEP_SUMMARY: %v", err)
+			}
+			if err := summaryFile.Close(); err != nil {
+				log.Printf("warning: could not close GITHUB_STEP_SUMMARY: %v", err)
+			}
+		}
+	}
+	return nil
 }
 
 // pushPublishedTreeAfterValidation is the legacy no-archive spelling retained

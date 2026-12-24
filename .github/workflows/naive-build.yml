@@ -1357,6 +1357,14 @@ jobs:
           path: cronet-artifacts-manifest.json
           retention-days: 1
 
+      - name: Upload Ubuntu-frozen native refresh candidate identity
+        if: inputs.native_change_targets != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: e07-native-refresh-candidate-identity
+          path: ${{ runner.temp }}/e07-candidate-identity.json
+          retention-days: 1
+
       - name: Setup Android NDK for validate-only link checks
         if: inputs.go_only || inputs.native_change_targets != ''
         uses: nttld/setup-ndk@v1
@@ -1436,6 +1444,12 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: e07-native-artifacts-manifest
+      - name: Download Ubuntu-frozen native refresh candidate identity
+        if: inputs.native_change_targets != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: e07-native-refresh-candidate-identity
+          path: ${{ runner.temp }}/e07-preflight-identity
       - name: Download reusable Android arm64 artifact
         uses: actions/download-artifact@v4
         with:
@@ -1484,6 +1498,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PRODUCER_RUN_ID: ${{ inputs.reuse_run_id || github.run_id }}
         run: bash scripts/ci/fetch-producer-evidence.sh "${PRODUCER_RUN_ID}" "${RUNNER_TEMP}/e07-producer-evidence.json"
+      - name: Pin declared refresh to Ubuntu-frozen previous go SHA
+        if: inputs.native_change_targets != ''
+        env:
+          PREFLIGHT_IDENTITY_FILE: ${{ runner.temp }}/e07-preflight-identity/e07-candidate-identity.json
+        run: |
+          set -euo pipefail
+          expected_previous=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["previous_go_commit"])' "${PREFLIGHT_IDENTITY_FILE}")
+          case "${expected_previous}" in
+            *[!0-9a-f]*|'') echo "FAIL: invalid Ubuntu-frozen previous_go_commit '${expected_previous}'" >&2; exit 1 ;;
+          esac
+          [ "${#expected_previous}" -eq 40 ] || {
+            echo "FAIL: Ubuntu-frozen previous_go_commit is not a full commit: ${expected_previous}" >&2
+            exit 1
+          }
+          actual_tip=$(git rev-parse "origin/${TARGET_BRANCH}^{commit}")
+          if [ "${actual_tip}" != "${expected_previous}" ]; then
+            echo "FAIL: published ${TARGET_BRANCH} tip is ${actual_tip}, but Ubuntu preflight froze ${expected_previous}; refusing to link a different candidate" >&2
+            exit 1
+          fi
+          echo "EXPECTED_PREVIOUS_GO_COMMIT=${expected_previous}" >> "$GITHUB_ENV"
+          echo "Apple pins previous go commit ${expected_previous} from Ubuntu preflight"
       - name: Validate and materialize the go-only candidate
         if: inputs.go_only
         env:
@@ -1506,12 +1541,35 @@ jobs:
           set -euo pipefail
           go run ./cmd/build-naive publish --branch "${TARGET_BRANCH}" \
             --targets "android_arm64,android_amd64,windows_amd64,darwin_arm64,ios_arm64" \
-            --previous-ref "origin/${TARGET_BRANCH}" \
+            --previous-ref "${EXPECTED_PREVIOUS_GO_COMMIT}" \
             --artifact-manifest cronet-artifacts-manifest.json \
             --producer-evidence "${RUNNER_TEMP}/e07-producer-evidence.json" \
             --native-change-targets "${NATIVE_CHANGE_TARGETS}" \
             --dry-run --candidate-dir "${RUNNER_TEMP}/e07-candidate" \
             --candidate-identity-output "${RUNNER_TEMP}/e07-candidate-identity.json"
+      - name: Require Apple candidate to match Ubuntu-frozen candidate
+        if: inputs.native_change_targets != ''
+        env:
+          PREFLIGHT_IDENTITY_FILE: ${{ runner.temp }}/e07-preflight-identity/e07-candidate-identity.json
+          APPLE_CANDIDATE_IDENTITY_FILE: ${{ runner.temp }}/e07-candidate-identity.json
+        run: |
+          set -euo pipefail
+          expected_candidate=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["candidate_sha256"])' "${PREFLIGHT_IDENTITY_FILE}")
+          apple_candidate=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["candidate_sha256"])' "${APPLE_CANDIDATE_IDENTITY_FILE}")
+          for digest in "${expected_candidate}" "${apple_candidate}"; do
+            case "${digest}" in
+              *[!0-9a-f]*|'') echo "FAIL: invalid candidate_sha256 '${digest}'" >&2; exit 1 ;;
+            esac
+            [ "${#digest}" -eq 64 ] || {
+              echo "FAIL: candidate_sha256 is not sha256: ${digest}" >&2
+              exit 1
+            }
+          done
+          if [ "${apple_candidate}" != "${expected_candidate}" ]; then
+            echo "FAIL: Apple materialized candidate ${apple_candidate} but Ubuntu froze ${expected_candidate}; refusing mixed-candidate link reports" >&2
+            exit 1
+          fi
+          echo "Apple candidate ${apple_candidate} matches Ubuntu-frozen candidate"
       - name: Check candidate Go link/ABI for Darwin arm64 and iOS arm64
         env:
           NATIVE_CANDIDATE_DIR: ${{ runner.temp }}/e07-candidate
@@ -1527,6 +1585,31 @@ jobs:
           name: e07-link-reports-apple
           path: ${{ runner.temp }}/e07-link-reports/
           retention-days: 1
+      - name: Download Ubuntu link reports for frozen-candidate verification
+        if: inputs.native_change_targets != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: e07-link-reports-ubuntu
+          path: ${{ runner.temp }}/e07-ubuntu-link-reports
+      - name: Verify all five link reports name the Ubuntu-frozen candidate
+        if: inputs.native_change_targets != ''
+        env:
+          NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id || github.run_id }}
+          NATIVE_CHANGE_TARGETS: ${{ inputs.native_change_targets }}
+        run: |
+          set -euo pipefail
+          verify_dir="${RUNNER_TEMP}/e07-all-link-reports"
+          rm -rf "${verify_dir}"
+          mkdir -p "${verify_dir}"
+          cp "${RUNNER_TEMP}"/e07-link-reports/link-*.json "${verify_dir}/"
+          cp "${RUNNER_TEMP}"/e07-ubuntu-link-reports/link-*.json "${verify_dir}/"
+          go run ./cmd/build-naive publish --branch "${TARGET_BRANCH}" \
+            --targets "android_arm64,android_amd64,windows_amd64,darwin_arm64,ios_arm64" \
+            --previous-ref "${EXPECTED_PREVIOUS_GO_COMMIT}" \
+            --artifact-manifest cronet-artifacts-manifest.json \
+            --producer-evidence "${RUNNER_TEMP}/e07-producer-evidence.json" \
+            --native-change-targets "${NATIVE_CHANGE_TARGETS}" \
+            --dry-run --link-report-dir "${verify_dir}"
 
   publish-go-only:
     # This is the only job that may write the go branch for go-only or a
