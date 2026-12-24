@@ -86,6 +86,64 @@ func TestNativeWorkflowGatesOnCompleteIdentityAndDoesNotCancel(t *testing.T) {
 	}
 }
 
+func TestPreviousPublishedTreeFetchForceUpdatesOnlyDedicatedTrackingRef(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", nativeIdentityWorkflow))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflow := string(raw)
+	const unforced = `git fetch --no-tags --depth=1 origin "${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"`
+	const forced = `git fetch --no-tags --depth=1 origin "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"`
+	if strings.Contains(workflow, unforced) {
+		t.Error("workflow still contains a non-forced previous-tree fetch that rejects a replaced go history")
+	}
+	if got := strings.Count(workflow, forced); got != 3 {
+		t.Fatalf("forced dedicated remote-tracking refspec count = %d, want exactly 3", got)
+	}
+	for _, line := range strings.Split(workflow, "\n") {
+		if strings.Contains(line, "git fetch") && strings.Contains(line, "refs/remotes/origin") && strings.TrimSpace(line) != forced {
+			t.Errorf("previous-tree fetch is not the dedicated forced tracking-ref refspec: %s", line)
+		}
+	}
+	for _, forbidden := range []string{"git fetch --prune", "git remote prune", "git update-ref -d"} {
+		if strings.Contains(workflow, forbidden) {
+			t.Errorf("workflow must not prune/delete refs while refreshing the previous-tree view: %q", forbidden)
+		}
+	}
+
+	for _, jobName := range []string{"publish", "validate-go-only-apple", "publish-go-only"} {
+		job := workflowJobText(t, workflow, jobName)
+		if got := strings.Count(job, forced); got != 1 {
+			t.Errorf("%s job forced tracking-ref fetch count = %d, want 1", jobName, got)
+		}
+		fetchAt := strings.Index(job, forced)
+		publishAt := strings.Index(job, "go run ./cmd/build-naive publish")
+		if fetchAt < 0 || publishAt < 0 || publishAt <= fetchAt {
+			t.Errorf("%s job must refresh the previous-tree tracking ref before invoking publish", jobName)
+		}
+	}
+
+	publishJob := workflowJobText(t, workflow, "publish")
+	if !strings.Contains(publishJob, `extra+=(--previous-ref "origin/${TARGET_BRANCH}")`) {
+		t.Error("publish preflight must keep resolving the previous tree from origin/${TARGET_BRANCH}")
+	}
+	apple := workflowJobText(t, workflow, "validate-go-only-apple")
+	for _, required := range []string{
+		`--previous-ref "origin/${TARGET_BRANCH}"`,
+		`--previous-ref "${EXPECTED_PREVIOUS_GO_COMMIT}"`,
+		`if [ "${actual_tip}" != "${expected_previous}" ]; then`,
+		`echo "EXPECTED_PREVIOUS_GO_COMMIT=${expected_previous}" >> "$GITHUB_ENV"`,
+	} {
+		if !strings.Contains(apple, required) {
+			t.Errorf("Apple validation lost previous-tip binding %q", required)
+		}
+	}
+	writer := workflowJobText(t, workflow, "publish-go-only")
+	if got := strings.Count(writer, `--previous-ref "origin/${TARGET_BRANCH}"`); got < 2 {
+		t.Errorf("final writer go-only/declared publish previous-ref count = %d, want 2", got)
+	}
+}
+
 func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", nativeIdentityWorkflow))
 	if err != nil {

@@ -1303,7 +1303,9 @@ jobs:
         run: |
           set -euo pipefail
           if git ls-remote --exit-code origin "refs/heads/${TARGET_BRANCH}" >/dev/null 2>&1; then
-            git fetch --no-tags --depth=1 origin "${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+            # Self-hosted checkouts retain old tracking refs across runs. Force-replace only
+            # this local remote-tracking ref; nothing is written to the remote repository.
+            git fetch --no-tags --depth=1 origin "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
           else
             echo "no previous ${TARGET_BRANCH} branch to fetch"
           fi
@@ -1493,7 +1495,8 @@ jobs:
       - name: Fetch the previous published tree without writing it
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin "${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+          # Force-replace only this checkout's local tracking ref; the remote is read-only here.
+          git fetch --no-tags --depth=1 origin "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
       - name: Fetch selected producer run and completed jobs (read-only API)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1686,7 +1689,8 @@ jobs:
       - name: Fetch the previous published tree without writing it
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin "${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+          # Force-replace only this checkout's local tracking ref; the remote is read-only here.
+          git fetch --no-tags --depth=1 origin "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
       - name: Fetch selected producer run and completed jobs (read-only API)
         env:
           GH_TOKEN: ${{ github.token }}
