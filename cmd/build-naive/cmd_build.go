@@ -227,8 +227,27 @@ func runGetClang(t Target) {
 	}
 }
 
+func prepareNativeBuildSource(t Target) error {
+	if t.OS != "ios" {
+		return nil
+	}
+	changed, err := applyIOSCronetMessagePumpSourcePatch(srcRoot)
+	if err != nil {
+		return err
+	}
+	if changed {
+		log.Printf("Applied pinned iOS Cronet source correction: exclude unavailable MessagePumpKqueue initialization (base/features.cc)")
+	} else {
+		log.Printf("Pinned iOS Cronet MessagePumpKqueue source correction is already present (base/features.cc)")
+	}
+	return nil
+}
+
 func buildTarget(t Target) {
 	outputDirectory := getOutputDirectory(t)
+	if err := prepareNativeBuildSource(t); err != nil {
+		log.Fatalf("failed to correct iOS Cronet MessagePumpKqueue source inconsistency for %s: %v", formatTargetLog(t), err)
+	}
 	runGetClang(t)
 	// Persist what get-clang actually supplied inside the cached output tree.
 	// A later actions/cache hit restores this observation with the compiled

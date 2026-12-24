@@ -37,6 +37,7 @@ func TestNativeSourceInventoryIsCompleteAndSpecific(t *testing.T) {
 		"cmd/build-naive/cmd_identity.go",
 		"cmd/build-naive/cmd_identity_evidence.go",
 		"cmd/build-naive/cmd_identity_links.go",
+		"cmd/build-naive/cmd_ios_source_patch.go",
 	}
 	paths, err := nativeSourcePathsAt(directory, "HEAD")
 	if err != nil {
