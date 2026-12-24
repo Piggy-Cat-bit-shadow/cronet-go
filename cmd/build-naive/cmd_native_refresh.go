@@ -116,11 +116,11 @@ func observeNativeRefreshPayloads(directory, previousRef string) ([]nativePayloa
 		if !ok {
 			return nil, fmt.Errorf("no native payload rule for controlled target %s", target)
 		}
-		previous, err := gitBlobAtRef(directory, previousRef, nativePath)
+		previous, err := readReferencedRegularBlob(directory, previousRef, nativePath)
 		if err != nil {
 			return nil, fmt.Errorf("target %s previous native payload is unavailable: %w", target, err)
 		}
-		current, err := os.ReadFile(filepath.Join(directory, filepath.FromSlash(nativePath)))
+		current, err := readStagedRegularBlob(directory, nativePath)
 		if err != nil {
 			return nil, fmt.Errorf("target %s current native payload %s is unavailable: %w", target, nativePath, err)
 		}
@@ -220,11 +220,11 @@ func validateExplicitNativeRefreshEvidence(directory, previousRef string, declar
 		if !exists {
 			continue
 		}
-		previous, err := gitBlobAtRef(directory, previousRef, identityPath)
+		previous, err := readReferencedRegularBlob(directory, previousRef, identityPath)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("target %s previous identity record %s is unavailable as an ordinary file: %w", target, identityPath, err)
 		}
-		current, err := os.ReadFile(filepath.Join(directory, filepath.FromSlash(identityPath)))
+		current, err := readStagedRegularBlob(directory, identityPath)
 		if err != nil {
 			return nil, fmt.Errorf("target %s current identity record %s is unreadable: %w", target, identityPath, err)
 		}

@@ -1,0 +1,508 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func writeNativeArtifactTreeFixture(t *testing.T, directory, manifestPath string) controlledArtifactManifest {
+	t.Helper()
+	manifest := controlledArtifactManifest{
+		SchemaVersion:    1,
+		Profile:          "jiejiebox",
+		SourceCommit:     strings.TrimSpace(runCommandOutput(directory, "git", "rev-parse", "HEAD")),
+		ChromiumBaseline: "154.0.8037.49",
+	}
+	for index, target := range controlledPublishTargets {
+		files := make(map[string]artifactManifestFile)
+		for _, relative := range requiredControlledArtifactFiles(target) {
+			var contents []byte
+			switch {
+			case relative == controlledNativeFiles[target]:
+				contents = []byte(strings.Repeat(string(rune('a'+index)), 1024*1024+index+1))
+			case strings.HasPrefix(relative, "include/") || relative == "include_cgo.go":
+				contents = []byte("// shared fixture header/binding " + relative + "\n")
+			default:
+				contents = []byte("// fixture target file " + relative + "\n")
+			}
+			writeTestFile(t, filepath.Join(directory, filepath.FromSlash(relative)), string(contents))
+			digest := sha256.Sum256(contents)
+			files[relative] = artifactManifestFile{SHA256: hex.EncodeToString(digest[:]), Bytes: int64(len(contents))}
+		}
+		manifest.Artifacts = append(manifest.Artifacts, artifactManifestEntry{
+			Artifact: controlledArtifactNames[target], Target: target, Files: files,
+		})
+	}
+	writeArtifactManifest(t, manifestPath, manifest)
+	return manifest
+}
+
+func setupStagedControlledNativeTreeFixture(t *testing.T) (string, string, controlledArtifactManifest) {
+	t.Helper()
+	directory := gitRepository(t, "")
+	for _, args := range [][]string{
+		{"git", "config", "user.name", "native-tree-test"},
+		{"git", "config", "user.email", "native-tree-test@example.invalid"},
+	} {
+		if err := runTestCommand(directory, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTestFile(t, filepath.Join(directory, "fixture-source.txt"), "seed source for the artifact manifest\n")
+	if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestCommand(directory, "git", "commit", "-m", "fixture base for staged artifact inventory"); err != nil {
+		t.Fatal(err)
+	}
+	// Keep a lightweight old published baseline with ordinary payload files so
+	// byte-observation helpers can compare the new staged objects against it.
+	for _, target := range controlledPublishTargets {
+		writeTestFile(t, filepath.Join(directory, filepath.FromSlash(controlledNativeFiles[target])), "old-regular-baseline-payload-"+target)
+	}
+	if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestCommand(directory, "git", "commit", "-m", "old ordinary native payload baseline"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestCommand(directory, "git", "branch", "go"); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(t.TempDir(), "cronet-artifacts-manifest.json")
+	manifest := writeNativeArtifactTreeFixture(t, directory, manifestPath)
+	if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	return directory, manifestPath, manifest
+}
+
+func TestControlledNativeArtifactTreeInventoryIsExactAndOrdinary(t *testing.T) {
+	t.Run("complete staged inventory passes and matches manifest", func(t *testing.T) {
+		directory, manifestPath, _ := setupStagedControlledNativeTreeFixture(t)
+		head := strings.TrimSpace(runCommandOutput(directory, "git", "rev-parse", "HEAD"))
+		if err := validateControlledArtifactManifest(manifestPath, directory, head); err != nil {
+			t.Fatalf("complete ordinary artifact fixture rejected: %v", err)
+		}
+		if err := validateStagedControlledNativeTree(directory, manifestPath); err != nil {
+			t.Fatalf("exact staged native tree rejected: %v", err)
+		}
+	})
+	t.Run("stale old file in controlled target is rejected", func(t *testing.T) {
+		directory, manifestPath, _ := setupStagedControlledNativeTreeFixture(t)
+		writeTestFile(t, filepath.Join(directory, "lib", "darwin_arm64", "stale-old-file.o"), "old leftover\n")
+		if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
+			t.Fatal(err)
+		}
+		err := validateStagedControlledNativeTree(directory, manifestPath)
+		requireNativeRefreshError(t, err, "darwin_arm64", "unexpected extra file", "stale or residual")
+	})
+	t.Run("extra shared header is rejected", func(t *testing.T) {
+		directory, manifestPath, _ := setupStagedControlledNativeTreeFixture(t)
+		writeTestFile(t, filepath.Join(directory, "include", "stale-old.h"), "// leftover header\n")
+		if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
+			t.Fatal(err)
+		}
+		err := validateStagedControlledNativeTree(directory, manifestPath)
+		requireNativeRefreshError(t, err, "include/stale-old.h", "unexpected extra file", "stale or residual")
+	})
+	t.Run("missing generated binding is rejected", func(t *testing.T) {
+		directory, manifestPath, _ := setupStagedControlledNativeTreeFixture(t)
+		relative := "lib/android_arm64/libcronet_purego.go"
+		if err := os.Remove(filepath.Join(directory, filepath.FromSlash(relative))); err != nil {
+			t.Fatal(err)
+		}
+		if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
+			t.Fatal(err)
+		}
+		err := validateStagedControlledNativeTree(directory, manifestPath)
+		requireNativeRefreshError(t, err, "missing required file", relative)
+	})
+	t.Run("staged content mismatch is rejected", func(t *testing.T) {
+		directory, manifestPath, _ := setupStagedControlledNativeTreeFixture(t)
+		relative := "lib/windows_amd64/libcronet.go"
+		writeTestFile(t, filepath.Join(directory, filepath.FromSlash(relative)), "// modified after manifest validation\n")
+		if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
+			t.Fatal(err)
+		}
+		err := validateStagedControlledNativeTree(directory, manifestPath)
+		requireNativeRefreshError(t, err, relative, "does not match the validated artifact manifest")
+	})
+	t.Run("staged symlink mode is rejected", func(t *testing.T) {
+		directory, manifestPath, _ := setupStagedControlledNativeTreeFixture(t)
+		relative := "lib/ios_arm64/libcronet.a"
+		object, err := gitIndexObjectForPath(directory, relative)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := runTestCommand(directory, "git", "update-index", "--cacheinfo", "120000,"+object.Object+","+relative); err != nil {
+			t.Fatal(err)
+		}
+		err = validateStagedControlledNativeTree(directory, manifestPath)
+		requireNativeRefreshError(t, err, relative, "mode 120000", "symlink", "ordinary regular files are required")
+	})
+	t.Run("manifest extra file is rejected", func(t *testing.T) {
+		directory, manifestPath, manifest := setupStagedControlledNativeTreeFixture(t)
+		extra := "lib/android_amd64/unexpected-extra.o"
+		writeTestFile(t, filepath.Join(directory, filepath.FromSlash(extra)), "unexpected artifact extra\n")
+		digest := sha256.Sum256([]byte("unexpected artifact extra\n"))
+		manifest.Artifacts[0].Files[extra] = artifactManifestFile{SHA256: hex.EncodeToString(digest[:]), Bytes: int64(len("unexpected artifact extra\n"))}
+		writeArtifactManifest(t, manifestPath, manifest)
+		err := validateControlledArtifactManifest(manifestPath, directory, manifest.SourceCommit)
+		requireNativeRefreshError(t, err, "unexpected extra file", extra)
+	})
+}
+
+func commitPreviousNativePayloadAsSymlink(t *testing.T, directory string) (string, string) {
+	t.Helper()
+	worktree := filepath.Join(t.TempDir(), "symlink-previous")
+	if err := runTestCommand(directory, "git", "worktree", "add", "--detach", worktree, "go"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runTestCommand(directory, "git", "worktree", "remove", "--force", worktree) })
+	targetText := filepath.Join(t.TempDir(), "link-target.txt")
+	writeTestFile(t, targetText, "not a native archive: this was a symlink target path\n")
+	rawOID, err := exec.Command("git", "-C", worktree, "hash-object", "-w", targetText).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oid := strings.TrimSpace(string(rawOID))
+	relative := controlledNativeFiles["darwin_arm64"]
+	if err := runTestCommand(worktree, "git", "update-index", "--cacheinfo", "120000,"+oid+","+relative); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestCommand(worktree, "git", "commit", "-m", "previous native payload is a symlink object"); err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(runCommandOutput(worktree, "git", "rev-parse", "HEAD")), relative
+}
+
+func TestPreviousAndStagedNativeObjectsRefuseSymlinks(t *testing.T) {
+	t.Run("previous go tree symlink payload is not treated as native bytes", func(t *testing.T) {
+		directory := setupPreviousRefRestoreFixture(t)
+		symlinkRef, relative := commitPreviousNativePayloadAsSymlink(t, directory)
+		err := validatePreviousPublishedNativeTree(directory, symlinkRef)
+		requireNativeRefreshError(t, err, relative, "mode 120000", "symlink", "ordinary regular files are required")
+		err = validateNativeRefreshEvidence(directory, symlinkRef)
+		requireNativeRefreshError(t, err, "darwin_arm64", "previous native payload", "mode 120000", "symlink")
+	})
+	t.Run("staged payload symlink is rejected before reading bytes", func(t *testing.T) {
+		directory, _, _ := setupStagedControlledNativeTreeFixture(t)
+		relative := controlledNativeFiles["ios_arm64"]
+		object, err := gitIndexObjectForPath(directory, relative)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := runTestCommand(directory, "git", "update-index", "--cacheinfo", "120000,"+object.Object+","+relative); err != nil {
+			t.Fatal(err)
+		}
+		_, err = observeNativeRefreshPayloads(directory, "go")
+		requireNativeRefreshError(t, err, "ios_arm64", "current native payload", "mode 120000", "symlink")
+	})
+}
+
+func TestArtifactManifestRejectsSymlinkWithMatchingTargetBytes(t *testing.T) {
+	root, manifestPath, _ := writeControlledArtifactManifestFixture(t)
+	relative := controlledNativeFiles["windows_amd64"]
+	path := filepath.Join(root, filepath.FromSlash(relative))
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkTarget := filepath.Join(t.TempDir(), "matching-regular-target.bin")
+	if err := os.WriteFile(linkTarget, contents, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(linkTarget, path); err != nil {
+		t.Skipf("creating a filesystem symlink is not permitted in this environment: %v", err)
+	}
+	err = validateControlledArtifactManifest(manifestPath, root, strings.Repeat("ab", 20))
+	requireNativeRefreshError(t, err, relative, "ordinary regular file", "symlink")
+}
+
+func writeLinkReportsForCandidateSHA(t *testing.T, reportDirectory, candidateSHA string) {
+	t.Helper()
+	for target, expected := range expectedNativeLinkReports {
+		report := nativeLinkReport{
+			SchemaVersion:   nativeLinkReportSchemaVersion,
+			Target:          target,
+			GOOS:            expected.GOOS,
+			GOARCH:          expected.GOARCH,
+			Mode:            expected.Mode,
+			CandidateSHA256: candidateSHA,
+			Status:          "linked",
+		}
+		raw, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(reportDirectory, "link-"+target+".json"), string(append(raw, '\n')))
+	}
+}
+
+func setupNativeRefreshLinkCandidateFixture(t *testing.T) (directory, evidencePath, sourceCommit, previousCommit string, receipt nativeGenerationReceipt) {
+	t.Helper()
+	directory, evidencePath = setupDeclaredNativeRefreshFixture(t, "darwin_arm64", "ios_arm64")
+	payloads, err := validateExplicitNativeRefreshEvidence(directory, "go", []string{"darwin_arm64", "ios_arm64"},
+		fixtureProducerRunID, fixtureProducerRunID, evidencePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceCommit = strings.TrimSpace(runCommandOutput(directory, "git", "rev-parse", "HEAD"))
+	previousCommit = strings.TrimSpace(runCommandOutput(directory, "git", "rev-parse", "go^{commit}"))
+	receipt, err = buildNativeGenerationReceipt(directory, sourceCommit, previousCommit, nativeRefreshModeExplicit,
+		[]string{"darwin_arm64", "ios_arm64"}, payloads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeNativeGenerationReceipt(directory, receipt); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	return directory, evidencePath, sourceCommit, previousCommit, receipt
+}
+
+func TestDeclaredNativeRefreshCandidateBindsLinkReportsToStagedTree(t *testing.T) {
+	directory, _, sourceCommit, previousCommit, receipt := setupNativeRefreshLinkCandidateFixture(t)
+	declared := []string{"darwin_arm64", "ios_arm64"}
+	identity, err := nativeRefreshCandidateIdentityAt(directory, sourceCommit, previousCommit, declared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if identity.SchemaVersion != nativeRefreshCandidateSchemaVersion || identity.Mode != nativeRefreshModeExplicit {
+		t.Errorf("unexpected candidate identity schema/mode: %+v", identity)
+	}
+	if identity.SourceCommit != sourceCommit || identity.PreviousGoCommit != previousCommit {
+		t.Errorf("candidate identity does not bind actual source/previous commits: %+v", identity)
+	}
+	if !hex40(identity.StagedTreeOID) || !hexDigest(identity.CandidateSHA256) {
+		t.Errorf("candidate identity lacks staged tree/digest: %+v", identity)
+	}
+	if strings.Join(identity.DeclaredNativeChangeTargets, ",") != "darwin_arm64,ios_arm64" {
+		t.Errorf("candidate identity declaration = %v", identity.DeclaredNativeChangeTargets)
+	}
+	if identity.ProducerRunID != fixtureProducerRunID || identity.ProducerRunAttempt != fixtureProducerRunAttempt {
+		t.Errorf("candidate identity producer = %q/%d", identity.ProducerRunID, identity.ProducerRunAttempt)
+	}
+	if len(identity.NativePayloads) != len(controlledPublishTargets) {
+		t.Errorf("candidate identity has %d native payloads, want five", len(identity.NativePayloads))
+	}
+	for _, payload := range receipt.NativePayloads {
+		if identity.NativePayloads[payload.Target] != payload.SHA256 {
+			t.Errorf("candidate identity payload digest for %s does not match receipt", payload.Target)
+		}
+	}
+	again, err := nativeRefreshCandidateIdentityAt(directory, sourceCommit, previousCommit, declared)
+	if err != nil || again.CandidateSHA256 != identity.CandidateSHA256 {
+		t.Fatalf("candidate identity is not deterministic: again=%+v err=%v", again, err)
+	}
+
+	reports := t.TempDir()
+	writeLinkReportsForCandidateSHA(t, reports, identity.CandidateSHA256)
+	if err := validateDeclaredNativeRefreshLinkReports(reports, directory, sourceCommit, previousCommit, declared); err != nil {
+		t.Fatalf("complete five-target reports for the exact staged candidate rejected: %v", err)
+	}
+	for _, testCase := range []struct {
+		name   string
+		mutate func(t *testing.T, reports string)
+		want   []string
+	}{
+		{name: "missing iOS c-archive report blocks", mutate: func(t *testing.T, reports string) {
+			if err := os.Remove(filepath.Join(reports, "link-ios_arm64.json")); err != nil {
+				t.Fatal(err)
+			}
+		}, want: []string{"ios_arm64", "missing"}},
+		{name: "failed report blocks", mutate: func(t *testing.T, reports string) {
+			path := filepath.Join(reports, "link-darwin_arm64.json")
+			report, err := readNativeLinkReport(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report.Status = "failed"
+			raw, _ := json.Marshal(report)
+			writeTestFile(t, path, string(raw))
+		}, want: []string{"darwin_arm64", "not successful"}},
+		{name: "report for a different candidate blocks", mutate: func(t *testing.T, reports string) {
+			path := filepath.Join(reports, "link-android_arm64.json")
+			report, err := readNativeLinkReport(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report.CandidateSHA256 = strings.Repeat("00", 32)
+			raw, _ := json.Marshal(report)
+			writeTestFile(t, path, string(raw))
+		}, want: []string{"android_arm64", "belongs to candidate"}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			caseReports := t.TempDir()
+			writeLinkReportsForCandidateSHA(t, caseReports, identity.CandidateSHA256)
+			testCase.mutate(t, caseReports)
+			err := validateDeclaredNativeRefreshLinkReports(caseReports, directory, sourceCommit, previousCommit, declared)
+			requireNativeRefreshError(t, err, testCase.want...)
+		})
+	}
+	if err := validateDeclaredNativeRefreshLinkReports("", directory, sourceCommit, previousCommit, declared); err == nil || !strings.Contains(err.Error(), "requires --link-report-dir") {
+		t.Fatalf("missing link report directory was not rejected: %v", err)
+	}
+
+	// The identity binds the actual staged tree, not just commit inputs: any
+	// staged file change invalidates reports for the old candidate.
+	writeTestFile(t, filepath.Join(directory, "lib", "windows_amd64", "go.mod"), "// staged tree changed after link checks\n")
+	if err := runTestCommand(directory, "git", "add", "-f", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := nativeRefreshCandidateIdentityAt(directory, sourceCommit, previousCommit, declared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed.StagedTreeOID == identity.StagedTreeOID || changed.CandidateSHA256 == identity.CandidateSHA256 {
+		t.Error("candidate identity did not change when the actual staged tree changed")
+	}
+	err = validateDeclaredNativeRefreshLinkReports(reports, directory, sourceCommit, previousCommit, declared)
+	requireNativeRefreshError(t, err, "belongs to candidate")
+}
+
+func TestPublishedArchiveTagIsAtomicWithFinalGoUpdate(t *testing.T) {
+	t.Run("success creates archive and advances go together", func(t *testing.T) {
+		work, oldTip, finalTip := setupAtomicPublishRemote(t)
+		tag := archivePreviousTagName("go", oldTip)
+		if err := pushPublishedTreeWithArchiveAfterValidation(work, "go", oldTip, tag, nil); err != nil {
+			t.Fatalf("successful atomic archive+branch update failed: %v", err)
+		}
+		if got, err := remoteBranchTip(work, "go"); err != nil || got != finalTip {
+			t.Fatalf("go tip = %q, err=%v, want %s", got, err, finalTip)
+		}
+		if got, err := remoteTagTip(work, tag); err != nil || got != oldTip {
+			t.Fatalf("archive tag = %q, err=%v, want old tip %s", got, err, oldTip)
+		}
+	})
+	t.Run("validation failure creates neither ref", func(t *testing.T) {
+		work, oldTip, _ := setupAtomicPublishRemote(t)
+		tag := archivePreviousTagName("go", oldTip)
+		canceled := errors.New("simulated final validation failure")
+		err := pushPublishedTreeWithArchiveAfterValidation(work, "go", oldTip, tag, func() error { return canceled })
+		if !errors.Is(err, canceled) {
+			t.Fatalf("validation error = %v, want cancellation", err)
+		}
+		if got, err := remoteBranchTip(work, "go"); err != nil || got != oldTip {
+			t.Fatalf("failed final validation moved go tip: got %q err=%v want %s", got, err, oldTip)
+		}
+		if got, err := remoteTagTip(work, tag); err != nil || got != "" {
+			t.Fatalf("failed final validation created archive tag %q (err=%v)", got, err)
+		}
+	})
+	t.Run("go lease race creates neither ref", func(t *testing.T) {
+		work, oldTip, _ := setupAtomicPublishRemote(t)
+		tag := archivePreviousTagName("go", oldTip)
+		remote := strings.TrimSpace(runCommandOutput(work, "git", "remote", "get-url", "origin"))
+		competitor := filepath.Join(t.TempDir(), "archive-race-competitor")
+		if err := runTestCommand(filepath.Dir(competitor), "git", "clone", remote, competitor); err != nil {
+			t.Fatal(err)
+		}
+		if err := runTestCommand(competitor, "git", "checkout", "-B", "go", "origin/go"); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{
+			{"git", "config", "user.name", "other-writer"},
+			{"git", "config", "user.email", "other-writer@example.invalid"},
+		} {
+			if err := runTestCommand(competitor, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeTestFile(t, filepath.Join(competitor, "race.txt"), "another writer moved go\n")
+		if err := runTestCommand(competitor, "git", "add", "-f", "-A"); err != nil {
+			t.Fatal(err)
+		}
+		if err := runTestCommand(competitor, "git", "commit", "-m", "competing official update"); err != nil {
+			t.Fatal(err)
+		}
+		otherTip := strings.TrimSpace(runCommandOutput(competitor, "git", "rev-parse", "HEAD"))
+		if err := runTestCommand(competitor, "git", "push", "origin", "HEAD:refs/heads/go"); err != nil {
+			t.Fatal(err)
+		}
+		err := pushPublishedTreeWithArchiveAfterValidation(work, "go", oldTip, tag, nil)
+		if err == nil || !strings.Contains(err.Error(), "published tip changed") {
+			t.Fatalf("expected lease refusal, got %v", err)
+		}
+		if got, err := remoteBranchTip(work, "go"); err != nil || got != otherTip {
+			t.Fatalf("lease race changed competitor tip: got %q err=%v want %s", got, err, otherTip)
+		}
+		if got, err := remoteTagTip(work, tag); err != nil || got != "" {
+			t.Fatalf("lease race left archive tag %q (err=%v)", got, err)
+		}
+	})
+}
+
+func TestDisposableStagingRefIsCleanedAfterBodyErrorAndSuccess(t *testing.T) {
+	for _, testCase := range []struct {
+		name    string
+		bodyErr error
+	}{
+		{name: "error path", bodyErr: errors.New("simulated validation or generation failure")},
+		{name: "success path"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			work, _, _ := setupAtomicPublishRemote(t)
+			branch := "publish-staging-cleanup-" + strings.ReplaceAll(testCase.name, " ", "-")
+			err := withPublishedStagingRef(work, work, branch, func() error {
+				tip, err := remoteBranchTip(work, branch)
+				if err != nil {
+					return err
+				}
+				if tip == "" {
+					return errors.New("body did not observe the pushed staging ref")
+				}
+				return testCase.bodyErr
+			})
+			if testCase.bodyErr != nil && !errors.Is(err, testCase.bodyErr) {
+				t.Fatalf("body error not preserved: got %v want wrapping %v", err, testCase.bodyErr)
+			}
+			if testCase.bodyErr == nil && err != nil {
+				t.Fatalf("successful staged body rejected: %v", err)
+			}
+			tip, err := remoteBranchTip(work, branch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tip != "" {
+				t.Fatalf("staging ref %s survived after body returned: %s", branch, tip)
+			}
+		})
+	}
+}
+
+func TestPublisherErrorReturnPathKeepsDeferredStagingCleanup(t *testing.T) {
+	raw, err := os.ReadFile("cmd_publish.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(raw)
+	start := strings.Index(source, "func publish() error {")
+	end := strings.Index(source, "\n// parsePublishTargets")
+	if start < 0 || end < start {
+		t.Fatal("cannot locate publish implementation")
+	}
+	body := source[start:end]
+	if strings.Contains(body, "log.Fatal(") || strings.Contains(body, "log.Fatalf(") {
+		t.Error("publish failure paths must return errors so deferred staging-ref cleanup runs, not call log.Fatal/os.Exit")
+	}
+	if !strings.Contains(body, "withPublishedStagingRef(") {
+		t.Error("publish does not guard the disposable staging ref with the error-returning cleanup helper")
+	}
+	if !strings.Contains(body, "pushPublishedTreeWithArchiveAfterValidation(") {
+		t.Error("publish does not use the atomic archive+go final push")
+	}
+}

@@ -141,9 +141,13 @@ func validateGoOnlyLinkReports(reportDirectory, directory, sourceRef, previousRe
 	if err != nil {
 		return err
 	}
+	return validateNativeLinkReportSet(reportDirectory, expected.CandidateSHA256)
+}
+
+func validateNativeLinkReportSet(reportDirectory, expectedCandidateSHA256 string) error {
 	entries, err := os.ReadDir(reportDirectory)
 	if err != nil {
-		return fmt.Errorf("read go-only link reports: %w", err)
+		return fmt.Errorf("read native link reports: %w", err)
 	}
 	allowedFiles := map[string]bool{nativeCandidateIdentityFileName: true}
 	for _, target := range controlledPublishTargets {
@@ -151,7 +155,7 @@ func validateGoOnlyLinkReports(reportDirectory, directory, sourceRef, previousRe
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() && !allowedFiles[entry.Name()] {
-			return fmt.Errorf("unexpected go-only link report file %q", entry.Name())
+			return fmt.Errorf("unexpected native link report file %q", entry.Name())
 		}
 	}
 	for _, target := range controlledPublishTargets {
@@ -159,7 +163,7 @@ func validateGoOnlyLinkReports(reportDirectory, directory, sourceRef, previousRe
 		path := filepath.Join(reportDirectory, "link-"+target+".json")
 		report, err := readNativeLinkReport(path)
 		if err != nil {
-			return fmt.Errorf("go-only link report for %s is missing or unreadable: %w", target, err)
+			return fmt.Errorf("native link report for %s is missing or unreadable: %w", target, err)
 		}
 		if report.SchemaVersion != nativeLinkReportSchemaVersion {
 			return fmt.Errorf("link report for %s has unsupported schema_version %d", target, report.SchemaVersion)
@@ -173,8 +177,8 @@ func validateGoOnlyLinkReports(reportDirectory, directory, sourceRef, previousRe
 		if report.Status != "linked" {
 			return fmt.Errorf("link report for %s is not successful: %q", target, report.Status)
 		}
-		if !strings.EqualFold(report.CandidateSHA256, expected.CandidateSHA256) {
-			return fmt.Errorf("link report for %s belongs to candidate %s, want %s", target, report.CandidateSHA256, expected.CandidateSHA256)
+		if !strings.EqualFold(report.CandidateSHA256, expectedCandidateSHA256) {
+			return fmt.Errorf("link report for %s belongs to candidate %s, want %s", target, report.CandidateSHA256, expectedCandidateSHA256)
 		}
 	}
 	return nil

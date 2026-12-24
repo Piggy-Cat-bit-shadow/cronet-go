@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -65,17 +66,12 @@ var controlledNativeFiles = map[string]string{
 // addition to the hashed inventory catches an artifact that carries only the
 // large binary and silently inherits old headers or Go binding files.
 func requiredControlledArtifactFiles(target string) []string {
-	files := []string{
-		"include/bidirectional_stream_c.h",
-		"include/cronet.idl_c.h",
-		"include/cronet_c.h",
-		"include/cronet_export.h",
-		"include/dummy.go",
-		"include_cgo.go",
-		"lib/" + target + "/go.mod",
+	files := append([]string(nil), controlledSharedNativeFiles...)
+	files = append(files,
+		"lib/"+target+"/go.mod",
 		nativeIdentityRecordPath(target),
 		controlledNativeFiles[target],
-	}
+	)
 	if target == "windows_amd64" {
 		return append(files, "lib/"+target+"/libcronet.go")
 	}
@@ -90,7 +86,9 @@ var commandPublish = &cobra.Command{
 	Use:   "publish",
 	Short: "Commit to go branch and push",
 	Run: func(cmd *cobra.Command, args []string) {
-		publish()
+		if err := publish(); err != nil {
+			log.Fatal(err)
+		}
 	},
 }
 
@@ -101,9 +99,9 @@ func init() {
 	commandPublish.Flags().StringVar(&publishArtifactManifest, "artifact-manifest", "", "Verified artifact manifest emitted from the downloaded build artifacts (required)")
 	commandPublish.Flags().BoolVar(&publishGoOnly, "go-only", false, "Publish only a root Go source update: require unchanged native inputs and byte-identical controlled native payloads versus the previous published tree, and keep all existing lib versions")
 	commandPublish.Flags().BoolVar(&publishValidateOnly, "validate-only", false, "Validate the go-only candidate and materialize it locally; never stage, commit, tag, or push")
-	commandPublish.Flags().StringVar(&publishCandidateDir, "candidate-dir", "", "Optional new directory for a validate-only candidate worktree (kept for Go link checks)")
-	commandPublish.Flags().StringVar(&publishCandidateIdentityOutput, "candidate-identity-output", "", "Optional validate-only JSON receipt binding candidate source/recipe/payloads for link reports")
-	commandPublish.Flags().StringVar(&publishLinkReportDir, "link-report-dir", "", "Directory of five successful link reports required before a real go-only publish writes any ref")
+	commandPublish.Flags().StringVar(&publishCandidateDir, "candidate-dir", "", "Optional new directory for a retained validate-only or dry-run candidate worktree (kept for Go link checks)")
+	commandPublish.Flags().StringVar(&publishCandidateIdentityOutput, "candidate-identity-output", "", "Optional validate-only or dry-run JSON receipt binding the materialized candidate for link reports")
+	commandPublish.Flags().StringVar(&publishLinkReportDir, "link-report-dir", "", "Directory of five successful link reports required before a real go-only or declared native refresh publish writes any ref")
 	commandPublish.Flags().StringVar(&publishProducerEvidence, "producer-evidence", "", "JSON file containing the selected producer run and jobs fetched independently from GitHub Actions")
 	commandPublish.Flags().BoolVar(&publishSeedUpgrade, "seed-upgrade", false, "One-time legacy migration: accept freshly built current-run records with the same five payload bytes and no prior identity records")
 	commandPublish.Flags().StringVar(&publishNativeChangeTargets, "native-change-targets", "", "Optional normal native refresh declaration: comma-separated exact controlled targets whose native payloads must change; every other controlled native payload must stay byte-identical. Empty keeps the strict all-five-changed rule")
@@ -111,26 +109,30 @@ func init() {
 	mainCommand.AddCommand(commandPublish)
 }
 
-func publish() {
+func publish() error {
 	log.Printf("Publishing to %s branch...", publishBranch)
 	nativeChangeTargets, err := parseNativeChangeTargets(publishNativeChangeTargets)
 	if err != nil {
-		log.Fatalf("invalid --native-change-targets: %v", err)
+		return fmt.Errorf("invalid --native-change-targets: %v", err)
 	}
 	if err := validatePublishOptionCombinations(publishGoOnly, publishValidateOnly, publishSeedUpgrade, publishDryRun, nativeChangeTargets); err != nil {
-		log.Fatalf("invalid publish options: %v", err)
+		return fmt.Errorf("invalid publish options: %v", err)
 	}
 	if publishSeedUpgrade && (os.Getenv("NATIVE_IDENTITY_RUN_ID") == "" || os.Getenv("NATIVE_IDENTITY_RUN_ID") != os.Getenv("GITHUB_RUN_ID")) {
-		log.Fatal("seed-upgrade requires artifacts produced by the current GitHub run, not a historical reuse")
+		return fmt.Errorf("seed-upgrade requires artifacts produced by the current GitHub run, not a historical reuse")
 	}
 	if len(nativeChangeTargets) > 0 {
 		if err := validateNativeChangeRunIdentity(os.Getenv("NATIVE_IDENTITY_RUN_ID"), os.Getenv("GITHUB_RUN_ID")); err != nil {
-			log.Fatalf("refusing declared native refresh: %v", err)
+			return fmt.Errorf("refusing declared native refresh: %v", err)
 		}
 		log.Printf("Declared native change targets: %s", strings.Join(nativeChangeTargets, " "))
 	}
 
-	mainCommit := strings.TrimSpace(runCommandOutput(projectRoot, "git", "rev-parse", "HEAD"))
+	mainCommitOutput, err := gitNativeIdentityOutput(projectRoot, "rev-parse", "HEAD")
+	if err != nil {
+		return fmt.Errorf("read checked-out source commit: %w", err)
+	}
+	mainCommit := strings.TrimSpace(string(mainCommitOutput))
 	// The module paths stay those of the upstream project: consumers pin github.com/sagernet/cronet-go
 	// and replace it with this repository, and a replacement module has to declare the path it is
 	// replaced *as*. The repository that hosts the commits is a different question, and publishing
@@ -140,23 +142,23 @@ func publish() {
 
 	requestedTargets, err := parsePublishTargets(publishTargets)
 	if err != nil {
-		log.Fatalf("invalid --targets: %v", err)
+		return fmt.Errorf("invalid --targets: %v", err)
 	}
 	if err := validateControlledPublishTargets(requestedTargets); err != nil {
-		log.Fatalf("refusing publish: %v", err)
+		return fmt.Errorf("refusing publish: %v", err)
 	}
 	manifestPath := strings.TrimSpace(publishArtifactManifest)
 	if manifestPath == "" {
-		log.Fatal("refusing publish: --artifact-manifest is required for the controlled target set")
+		return fmt.Errorf("refusing publish: --artifact-manifest is required for the controlled target set")
 	}
 	if !filepath.IsAbs(manifestPath) {
 		manifestPath = filepath.Join(projectRoot, manifestPath)
 	}
 	if err := validateControlledArtifactManifest(manifestPath, projectRoot, mainCommit); err != nil {
-		log.Fatalf("refusing publish: invalid artifact manifest: %v", err)
+		return fmt.Errorf("refusing publish: invalid artifact manifest: %v", err)
 	}
 	if err := validateNativeIdentityEvidence(projectRoot, os.Getenv("NATIVE_IDENTITY_RUN_ID"), os.Getenv("GITHUB_RUN_ID"), publishProducerEvidence); err != nil {
-		log.Fatalf("refusing publish: invalid native identity evidence: %v", err)
+		return fmt.Errorf("refusing publish: invalid native identity evidence: %v", err)
 	}
 	// Empty --targets is rejected above. Every successful path is a controlled
 	// partial publish with an explicit five-target list.
@@ -166,61 +168,94 @@ func publish() {
 		previousRef = "origin/" + publishBranch
 	}
 	if partialPublish && !gitRefAvailable(projectRoot, previousRef) {
-		log.Fatalf("previous published ref %q is not available; fetch it before publishing with --targets", previousRef)
+		return fmt.Errorf("previous published ref %q is not available; fetch it before publishing with --targets", previousRef)
 	}
 	expectedPreviousTip, err := remoteBranchTip(projectRoot, publishBranch)
 	if err != nil {
-		log.Fatalf("failed to read previous published tip: %v", err)
+		return fmt.Errorf("failed to read previous published tip: %v", err)
 	}
-	if expectedPreviousTip != "" {
-		previousCommit := strings.TrimSpace(runCommandOutput(projectRoot, "git", "rev-parse", previousRef+"^{commit}"))
-		if err := validatePreviousPublishedTip(previousRef, previousCommit, publishBranch, expectedPreviousTip); err != nil {
-			log.Fatal(err)
-		}
+	previousCommitOutput, err := gitNativeIdentityOutput(projectRoot, "rev-parse", previousRef+"^{commit}")
+	if err != nil {
+		return fmt.Errorf("resolve previous published ref %q: %w", previousRef, err)
 	}
+	previousCommit := strings.TrimSpace(string(previousCommitOutput))
+	if err := validatePreviousPublishedTip(previousRef, previousCommit, publishBranch, expectedPreviousTip); err != nil {
+		return err
+	}
+	// All subsequent comparisons use the exact resolved old go commit, never a
+	// mutable branch name. The lease-protected final push still re-reads the
+	// remote tip and refuses if it moved while staging.
+	baselineCommit := previousCommit
 	if len(nativeChangeTargets) > 0 && expectedPreviousTip == "" {
-		log.Fatal("refusing declared native refresh: no previously published go tip is available for the required byte comparison")
+		return fmt.Errorf("refusing declared native refresh: no previously published go tip is available for the required byte comparison")
+	}
+	if err := validatePreviousPublishedNativeTree(projectRoot, baselineCommit); err != nil {
+		return fmt.Errorf("refusing publish: %w", err)
 	}
 	if publishGoOnly {
 		if expectedPreviousTip == "" {
-			log.Fatal("refusing go-only publish: no previous published tree is available for native identity proof")
+			return fmt.Errorf("refusing go-only publish: no previous published tree is available for native identity proof")
 		}
-		if err := validateGoOnlyPublishEvidence(projectRoot, mainCommit, previousRef, manifestPath); err != nil {
-			log.Fatalf("refusing go-only publish: %v", err)
+		if err := validateGoOnlyPublishEvidence(projectRoot, mainCommit, baselineCommit, manifestPath); err != nil {
+			return fmt.Errorf("refusing go-only publish: %v", err)
 		}
 	}
 	if publishValidateOnly {
-		candidate, cleanup, err := materializeValidatedGoOnlyCandidate(projectRoot, previousRef, requestedTargets, publishCandidateDir)
+		candidate, cleanup, err := materializeValidatedGoOnlyCandidate(projectRoot, baselineCommit, requestedTargets, publishCandidateDir)
 		if err != nil {
-			log.Fatalf("refusing validate-only: %v", err)
+			return fmt.Errorf("refusing validate-only: %v", err)
 		}
 		if cleanup != nil {
 			defer cleanup()
 		}
 		if strings.TrimSpace(publishCandidateIdentityOutput) != "" {
-			if err := writeNativeCandidateIdentity(publishCandidateIdentityOutput, projectRoot, mainCommit, previousRef); err != nil {
-				log.Fatalf("refusing validate-only: cannot write candidate identity receipt: %v", err)
+			if err := writeNativeCandidateIdentity(publishCandidateIdentityOutput, projectRoot, mainCommit, baselineCommit); err != nil {
+				return fmt.Errorf("refusing validate-only: cannot write candidate identity receipt: %v", err)
 			}
 		}
 		log.Printf("VALIDATE-ONLY: candidate ready at %s; no ref was changed", candidate)
-		return
+		return nil
 	}
 	if publishGoOnly {
-		if err := validateGoOnlyLinkReports(publishLinkReportDir, projectRoot, mainCommit, previousRef); err != nil {
-			log.Fatalf("refusing go-only publish: %v", err)
+		if err := validateGoOnlyLinkReports(publishLinkReportDir, projectRoot, mainCommit, baselineCommit); err != nil {
+			return fmt.Errorf("refusing go-only publish: %v", err)
 		}
 	}
 
-	temporaryDirectory, err := os.MkdirTemp("", "cronet-go-publish-")
-	if err != nil {
-		log.Fatalf("failed to create temp dir: %v", err)
+	temporaryDirectory := ""
+	keepCandidateDirectory := false
+	if publishDryRun && strings.TrimSpace(publishCandidateDir) != "" {
+		candidateDirectory, err := filepath.Abs(strings.TrimSpace(publishCandidateDir))
+		if err != nil {
+			return fmt.Errorf("resolve dry-run candidate directory: %w", err)
+		}
+		if _, err := os.Lstat(candidateDirectory); err == nil {
+			return fmt.Errorf("dry-run candidate directory %s already exists", candidateDirectory)
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("stat dry-run candidate directory: %w", err)
+		}
+		temporaryDirectory = candidateDirectory
+	} else {
+		temporaryDirectory, err = os.MkdirTemp("", "cronet-go-publish-")
+		if err != nil {
+			return fmt.Errorf("failed to create temp dir: %v", err)
+		}
 	}
 	defer func() {
-		runCommand(projectRoot, "git", "worktree", "remove", "--force", temporaryDirectory)
+		if keepCandidateDirectory {
+			return
+		}
+		cleanup := exec.Command("git", "worktree", "remove", "--force", temporaryDirectory)
+		cleanup.Dir = projectRoot
+		if output, err := cleanup.CombinedOutput(); err != nil {
+			log.Printf("warning: could not remove temporary worktree %s: %v (%s)", temporaryDirectory, err, strings.TrimSpace(string(output)))
+		}
 		os.RemoveAll(temporaryDirectory)
 	}()
 
-	runCommand(projectRoot, "git", "worktree", "add", temporaryDirectory, "HEAD")
+	if err := runPublishCommand(projectRoot, "git", "worktree", "add", temporaryDirectory, "HEAD"); err != nil {
+		return fmt.Errorf("create staging worktree: %w", err)
+	}
 
 	// === Step 1: Push main module + lib submodules ===
 	log.Print("Step 1: Publishing main module and lib submodules...")
@@ -230,13 +265,15 @@ func publish() {
 		// version. Start that half of the module tree from the previously published commit, not
 		// from main: main's checked-in lib/ is a mixture of older generations. HEAD still supplies
 		// the Go sources and other module files for the new commit.
-		runCommand(temporaryDirectory, "git", "restore", "--source="+previousRef, "--staged", "--worktree", "--", "lib", "all", "include", "include_cgo.go")
+		if err := runPublishCommand(temporaryDirectory, "git", "restore", "--source="+baselineCommit, "--staged", "--worktree", "--", "lib", "all", "include", "include_cgo.go"); err != nil {
+			return fmt.Errorf("restore previous published tree %s: %w", baselineCommit, err)
+		}
 		availableTargets, err := libTargetDirectories(temporaryDirectory)
 		if err != nil {
-			log.Fatalf("failed to read previous lib targets: %v", err)
+			return fmt.Errorf("failed to read previous lib targets: %v", err)
 		}
 		if err := validatePublishTargets(availableTargets, requestedTargets); err != nil {
-			log.Fatalf("invalid --targets: %v", err)
+			return fmt.Errorf("invalid --targets: %v", err)
 		}
 		if publishGoOnly {
 			// The proof above requires the freshly built controlled native
@@ -246,56 +283,77 @@ func publish() {
 			log.Print("Go-only publish: retaining previous published lib/include tree")
 		} else {
 			for _, target := range requestedTargets {
-				copyDirectory(filepath.Join(projectRoot, "lib", target), filepath.Join(temporaryDirectory, "lib", target))
+				if err := copyPublishDirectory(filepath.Join(projectRoot, "lib", target), filepath.Join(temporaryDirectory, "lib", target)); err != nil {
+					return fmt.Errorf("stage published target %s: %w", target, err)
+				}
 			}
-			copyDirectory(filepath.Join(projectRoot, "include"), filepath.Join(temporaryDirectory, "include"))
-			copyFile(filepath.Join(projectRoot, "include_cgo.go"), filepath.Join(temporaryDirectory, "include_cgo.go"))
+			if err := copyPublishDirectory(filepath.Join(projectRoot, "include"), filepath.Join(temporaryDirectory, "include")); err != nil {
+				return fmt.Errorf("stage shared headers: %w", err)
+			}
+			if err := copyPublishFile(filepath.Join(projectRoot, "include_cgo.go"), filepath.Join(temporaryDirectory, "include_cgo.go")); err != nil {
+				return fmt.Errorf("stage include_cgo.go: %w", err)
+			}
 		}
 	} else {
-		copyDirectory(filepath.Join(projectRoot, "lib"), filepath.Join(temporaryDirectory, "lib"))
-		copyDirectory(filepath.Join(projectRoot, "include"), filepath.Join(temporaryDirectory, "include"))
-		copyFile(filepath.Join(projectRoot, "include_cgo.go"), filepath.Join(temporaryDirectory, "include_cgo.go"))
+		// partialPublish is currently always true; retain the full-copy branch
+		// behind the same ordinary-file checks if another caller flips it.
+		if err := copyPublishDirectory(filepath.Join(projectRoot, "lib"), filepath.Join(temporaryDirectory, "lib")); err != nil {
+			return fmt.Errorf("stage all libraries: %w", err)
+		}
+		if err := copyPublishDirectory(filepath.Join(projectRoot, "include"), filepath.Join(temporaryDirectory, "include")); err != nil {
+			return fmt.Errorf("stage shared headers: %w", err)
+		}
+		if err := copyPublishFile(filepath.Join(projectRoot, "include_cgo.go"), filepath.Join(temporaryDirectory, "include_cgo.go")); err != nil {
+			return fmt.Errorf("stage include_cgo.go: %w", err)
+		}
 	}
 
 	// Use -f (force add) to include .gitignore'd files
-	runCommand(temporaryDirectory, "git", "add", "-f", "-A")
+	if err := runPublishCommand(temporaryDirectory, "git", "add", "-f", "-A"); err != nil {
+		return fmt.Errorf("stage candidate tree: %w", err)
+	}
+	if !publishGoOnly {
+		if err := validateStagedControlledNativeTree(temporaryDirectory, manifestPath); err != nil {
+			return fmt.Errorf("refusing publish: staged controlled native tree is invalid: %w", err)
+		}
+	}
 
 	// The manifest names five artifacts, but only files that truly differ from
 	// the previous published tree are refreshed. Refuse any drift before a push.
-	refreshedTargets := changedLibraryTargetsFrom(temporaryDirectory, previousRef)
+	refreshedTargets := changedLibraryTargetsFrom(temporaryDirectory, baselineCommit)
 	var nativePayloads []nativePayloadEvidence
 	nativeRefreshMode := ""
 	if publishGoOnly {
 		if len(refreshedTargets) != 0 {
-			log.Fatalf("refusing go-only publish: staged changes under lib targets %s; native libraries must stay at %s", strings.Join(refreshedTargets, ", "), previousRef)
+			return fmt.Errorf("refusing go-only publish: staged changes under lib targets %s; native libraries must stay at %s", strings.Join(refreshedTargets, ", "), baselineCommit)
 		}
-		if err := validateGoOnlyStagedTree(temporaryDirectory, previousRef); err != nil {
-			log.Fatalf("refusing go-only publish: %v", err)
+		if err := validateGoOnlyStagedTree(temporaryDirectory, baselineCommit); err != nil {
+			return fmt.Errorf("refusing go-only publish: %v", err)
 		}
 	} else {
 		if err := validateRefreshedTargets(requestedTargets, refreshedTargets); err != nil {
-			log.Fatalf("refusing publish: %v", err)
+			return fmt.Errorf("refusing publish: %v", err)
 		}
 		if publishSeedUpgrade {
-			if err := validateLegacySeedUpgradeEvidence(temporaryDirectory, previousRef, publishProducerEvidence, os.Getenv("NATIVE_IDENTITY_RUN_ID"), os.Getenv("GITHUB_RUN_ID")); err != nil {
-				log.Fatalf("refusing seed-upgrade: %v", err)
+			if err := validateLegacySeedUpgradeEvidence(temporaryDirectory, baselineCommit, publishProducerEvidence, os.Getenv("NATIVE_IDENTITY_RUN_ID"), os.Getenv("GITHUB_RUN_ID")); err != nil {
+				return fmt.Errorf("refusing seed-upgrade: %v", err)
 			}
-			nativePayloads, err = observeNativeRefreshPayloads(temporaryDirectory, previousRef)
+			nativePayloads, err = observeNativeRefreshPayloads(temporaryDirectory, baselineCommit)
 			if err != nil {
-				log.Fatalf("refusing seed-upgrade: cannot build native generation receipt: %v", err)
+				return fmt.Errorf("refusing seed-upgrade: cannot build native generation receipt: %v", err)
 			}
 			nativeRefreshMode = nativeRefreshModeSeed
 		} else if len(nativeChangeTargets) > 0 {
-			nativePayloads, err = validateExplicitNativeRefreshEvidence(temporaryDirectory, previousRef, nativeChangeTargets,
+			nativePayloads, err = validateExplicitNativeRefreshEvidence(temporaryDirectory, baselineCommit, nativeChangeTargets,
 				os.Getenv("NATIVE_IDENTITY_RUN_ID"), os.Getenv("GITHUB_RUN_ID"), publishProducerEvidence)
 			if err != nil {
-				log.Fatalf("refusing declared native refresh: %v", err)
+				return fmt.Errorf("refusing declared native refresh: %v", err)
 			}
 			nativeRefreshMode = nativeRefreshModeExplicit
 		} else {
-			nativePayloads, err = validateNativeRefreshEvidenceForTargets(temporaryDirectory, previousRef, nil)
+			nativePayloads, err = validateNativeRefreshEvidenceForTargets(temporaryDirectory, baselineCommit, nil)
 			if err != nil {
-				log.Fatalf("refusing publish: %v", err)
+				return fmt.Errorf("refusing publish: %v", err)
 			}
 			nativeRefreshMode = nativeRefreshModeFull
 		}
@@ -303,50 +361,72 @@ func publish() {
 
 	var generationReceipt nativeGenerationReceipt
 	if !publishGoOnly {
-		generationReceipt, err = buildNativeGenerationReceipt(temporaryDirectory, mainCommit, expectedPreviousTip,
+		generationReceipt, err = buildNativeGenerationReceipt(temporaryDirectory, mainCommit, baselineCommit,
 			nativeRefreshMode, nativeChangeTargets, nativePayloads)
 		if err != nil {
-			log.Fatalf("refusing publish: invalid native generation receipt: %v", err)
-		}
-		if publishDryRun {
-			raw, err := json.MarshalIndent(generationReceipt, "", "  ")
-			if err != nil {
-				log.Fatalf("refusing dry-run: cannot encode native generation receipt: %v", err)
-			}
-			log.Printf("DRY-RUN: declared native change set validated; no ref was changed\n%s", raw)
-			return
+			return fmt.Errorf("refusing publish: invalid native generation receipt: %v", err)
 		}
 		if err := writeNativeGenerationReceipt(temporaryDirectory, generationReceipt); err != nil {
-			log.Fatalf("refusing publish: cannot write native generation receipt: %v", err)
+			return fmt.Errorf("refusing publish: cannot write native generation receipt: %v", err)
 		}
-		runCommand(temporaryDirectory, "git", "add", "-f", "-A")
+		if err := runPublishCommand(temporaryDirectory, "git", "add", "-f", "-A"); err != nil {
+			return fmt.Errorf("stage native generation receipt: %w", err)
+		}
+		if publishDryRun {
+			if strings.TrimSpace(publishCandidateIdentityOutput) != "" {
+				if err := writeNativeRefreshCandidateIdentity(publishCandidateIdentityOutput, temporaryDirectory, mainCommit, baselineCommit, nativeChangeTargets); err != nil {
+					return fmt.Errorf("refusing dry-run: cannot write native refresh candidate identity receipt: %v", err)
+				}
+			}
+			keepCandidateDirectory = strings.TrimSpace(publishCandidateDir) != ""
+			raw, err := json.MarshalIndent(generationReceipt, "", "  ")
+			if err != nil {
+				return fmt.Errorf("refusing dry-run: cannot encode native generation receipt: %v", err)
+			}
+			log.Printf("DRY-RUN: declared native change set validated; no ref was changed\n%s", raw)
+			return nil
+		}
+		if len(nativeChangeTargets) > 0 {
+			if err := validateDeclaredNativeRefreshLinkReports(publishLinkReportDir, temporaryDirectory, mainCommit, baselineCommit, nativeChangeTargets); err != nil {
+				return fmt.Errorf("refusing declared native refresh: %v", err)
+			}
+		}
 		log.Printf("Native generation receipt: %s (mode=%s; verified changed=%s; byte-identical=%s)", nativeGenerationReceiptPath,
 			generationReceipt.Mode, strings.Join(nativeChangeTargets, ","), strings.Join(generationReceipt.ByteIdenticalNativeTargets, ","))
 	}
 
 	commitMessage := fmt.Sprintf("Build from %s", mainCommit[:8])
 	if publishGoOnly {
-		commitMessage += "\n\nGo-only update: native libraries, include files and lib module versions unchanged from " + previousRef
+		commitMessage += "\n\nGo-only update: native libraries, include files and lib module versions unchanged from " + baselineCommit
 	} else if publishSeedUpgrade {
-		commitMessage += "\n\nIdentity-only legacy seed upgrade: five native payloads byte-identical to " + previousRef + " and observed-identity evidence added by a fresh completed producer run"
+		commitMessage += "\n\nIdentity-only legacy seed upgrade: five native payloads byte-identical to " + baselineCommit + " and observed-identity evidence added by a fresh completed producer run"
 	} else if len(nativeChangeTargets) > 0 {
 		commitMessage += "\n\nDeclared native change targets verified changed: " + strings.Join(nativeChangeTargets, ", ")
 		if len(generationReceipt.ByteIdenticalNativeTargets) > 0 {
-			commitMessage += "\nByte-identical native payloads retained from " + previousRef + ": " + strings.Join(generationReceipt.ByteIdenticalNativeTargets, ", ")
+			commitMessage += "\nByte-identical native payloads retained from " + baselineCommit + ": " + strings.Join(generationReceipt.ByteIdenticalNativeTargets, ", ")
 		} else {
-			commitMessage += "\nNo controlled native payload was byte-identical to " + previousRef
+			commitMessage += "\nNo controlled native payload was byte-identical to " + baselineCommit
 		}
 		commitMessage += "\nAll five controlled lib modules carry new current-run identity records; declaration recorded in " + nativeGenerationReceiptPath
 	} else if len(refreshedTargets) > 0 {
 		commitMessage += "\n\nRebuilt native libraries: " + strings.Join(refreshedTargets, ", ")
 	}
-	runCommand(temporaryDirectory, "git", "commit", "-m", commitMessage)
+	if err := runPublishCommand(temporaryDirectory, "git", "commit", "-m", commitMessage); err != nil {
+		return fmt.Errorf("create first publication commit: %w", err)
+	}
 
-	firstCommit := strings.TrimSpace(runCommandOutput(temporaryDirectory, "git", "rev-parse", "HEAD"))
-	commitTime := getCommitTime(temporaryDirectory, firstCommit)
+	firstCommitOutput, err := gitNativeIdentityOutput(temporaryDirectory, "rev-parse", "HEAD")
+	if err != nil {
+		return fmt.Errorf("resolve first publication commit: %w", err)
+	}
+	firstCommit := strings.TrimSpace(string(firstCommitOutput))
+	commitTime, err := getCommitTime(temporaryDirectory, firstCommit)
+	if err != nil {
+		return err
+	}
 	allTargets, err := libTargetDirectories(temporaryDirectory)
 	if err != nil {
-		log.Fatalf("failed to read lib targets: %v", err)
+		return fmt.Errorf("failed to read lib targets: %v", err)
 	}
 
 	// The lib submodules have no tags of their own - a tag such as v0.0.1-143.0.7499.109-2 belongs to
@@ -355,111 +435,151 @@ func publish() {
 
 	previousVersions, err := parseLibraryVersionsFromAllGoMod(filepath.Join(temporaryDirectory, "all", "go.mod"), modulePath)
 	if err != nil {
-		log.Fatalf("failed to read previous lib versions: %v", err)
+		return fmt.Errorf("failed to read previous lib versions: %v", err)
 	}
 	libVersions, err := libraryVersionsForPublish(allTargets, refreshedTargets, libVersion, previousVersions)
 	if err != nil {
-		log.Fatalf("failed to build published lib versions: %v", err)
+		return fmt.Errorf("failed to build published lib versions: %v", err)
 	}
 	if err := validateLibraryVersionMapping(allTargets, refreshedTargets, libVersion, previousVersions, libVersions); err != nil {
-		log.Fatalf("refusing publish: %v", err)
+		return fmt.Errorf("refusing publish: %v", err)
+	}
+
+	// The archive tag is part of the same atomic final push as the go branch.
+	// It is therefore created only after every validation above has passed and
+	// never survives a failed lease or final push.
+	archiveTag := ""
+	if !publishGoOnly && expectedPreviousTip != "" {
+		tag := archivePreviousTagName(publishBranch, expectedPreviousTip)
+		existing, err := remoteTagTip(projectRoot, tag)
+		if err != nil {
+			return fmt.Errorf("read previous archive tag %s: %w", tag, err)
+		}
+		switch existing {
+		case "":
+			archiveTag = tag
+		case expectedPreviousTip:
+			log.Printf("already archived %s at %s", expectedPreviousTip, tag)
+		default:
+			return fmt.Errorf("archive tag %s already points to %s, not previous published tip %s", tag, existing, expectedPreviousTip)
+		}
 	}
 
 	// Nothing has been written to the consuming branch. Stage the first commit
 	// on a disposable ref so the go command can resolve its canonical version;
 	// only the fully generated and verified second commit may update the
-	// published branch, through one lease-protected push below.
+	// published branch, through one lease-protected push below. Every failure
+	// in the closure returns an error so its deferred cleanup always runs; no
+	// helper on this path calls os.Exit/log.Fatal.
 	stagingBranch := "publish-staging-" + firstCommit[:12]
-	runCommand(temporaryDirectory, "git", "push", "--force", "origin", "HEAD:refs/heads/"+stagingBranch)
-	defer func() {
-		cleanup := exec.Command("git", "push", "origin", ":refs/heads/"+stagingBranch)
-		cleanup.Dir = projectRoot
-		if output, err := cleanup.CombinedOutput(); err != nil {
-			log.Printf("warning: could not delete staging ref %s: %v (%s)", stagingBranch, err, strings.TrimSpace(string(output)))
-		}
-	}()
-
-	// The root module does carry tags, so its pseudo-version has to be built on the highest tag that is
-	// reachable from the commit. v0.0.0-<time>-<sha> is not that version: it sorts *below* the
-	// v0.0.1-<chromium>-<n>.0.<time>-<sha> pin a consumer already holds, and a module graph that mixes
-	// the two would keep the older commit and silently ignore this build. Ask the go command, which
-	// computes the canonical version and, in doing so, proves the pushed commit is fetchable.
-	rootVersion := resolveModuleVersion(temporaryDirectory, environment, modulePath, firstCommit)
-
-	if publishGoOnly {
-		log.Printf("First commit: %s, root module %s, existing lib versions retained", firstCommit[:12], rootVersion)
-	} else {
-		log.Printf("First commit: %s, root module %s, lib submodules %s", firstCommit[:12], rootVersion, libVersion)
-	}
-
-	// === Step 2: Generate and push all package ===
-	log.Print("Step 2: Generating all package...")
-
-	libDirectory := filepath.Join(temporaryDirectory, "lib")
-	if len(allTargets) == 0 {
-		log.Fatal("no lib directories found")
-	}
-
-	generateAllPackage(temporaryDirectory, modulePath, rootVersion, allTargets, libVersions)
-
-	// Pin every refreshed lib submodule at the root module version it is published with. The submodules
-	// do not import the root module, but a consumer that fetches a lib module alone then still sees
-	// which binding release it belongs to. A go-only update leaves every lib module exactly as it
-	// was published: changing a go.mod inside an already versioned module would mutate its identity.
-	if publishGoOnly {
-		log.Print("Go-only publish: keeping all existing lib submodule files and versions")
-	} else {
-		fixLibSubmoduleVersions(libDirectory, refreshedTargets, rootVersion)
-	}
-
-	allDirectory := filepath.Join(temporaryDirectory, "all")
-	runGoModTidy(allDirectory, environment)
-
-	// tidy is allowed to choose versions; it is not allowed to choose a different one than the
-	// commit that was just pushed. If it did, the branch would advertise a revision it was not built
-	// from, which is exactly the situation that this step exists to rule out.
-	assertSelectedVersion(allDirectory, environment, modulePath, rootVersion)
-
-	runCommand(temporaryDirectory, "git", "add", "-f", "-A")
-	runCommand(temporaryDirectory, "git", "commit", "-m", fmt.Sprintf("Generate all package for %s", rootVersion))
-	secondCommit := strings.TrimSpace(runCommandOutput(temporaryDirectory, "git", "rev-parse", "HEAD"))
-	runCommand(temporaryDirectory, "git", "push", "--force", "origin", "HEAD:refs/heads/"+stagingBranch)
-
-	var publishedVersion string
-	err = pushPublishedTreeAfterValidation(temporaryDirectory, publishBranch, expectedPreviousTip, func() error {
-		finalVersions, err := parseLibraryVersionsFromAllGoMod(filepath.Join(allDirectory, "go.mod"), modulePath)
-		if err != nil {
-			return fmt.Errorf("read final all/go.mod: %w", err)
-		}
-		if err := validateLibraryVersionMapping(allTargets, refreshedTargets, libVersion, previousVersions, finalVersions); err != nil {
-			return fmt.Errorf("final all/go.mod mapping: %w", err)
-		}
-		version, err := resolveModuleVersionChecked(temporaryDirectory, environment, modulePath, secondCommit)
+	if err := withPublishedStagingRef(projectRoot, temporaryDirectory, stagingBranch, func() error {
+		// The root module does carry tags, so its pseudo-version has to be built on the highest tag that is
+		// reachable from the commit. v0.0.0-<time>-<sha> is not that version: it sorts *below* the
+		// v0.0.1-<chromium>-<n>.0.<time>-<sha> pin a consumer already holds, and a module graph that mixes
+		// the two would keep the older commit and silently ignore this build. Ask the go command, which
+		// computes the canonical version and, in doing so, proves the pushed commit is fetchable.
+		rootVersion, err := resolveModuleVersionChecked(temporaryDirectory, environment, modulePath, firstCommit)
 		if err != nil {
 			return err
 		}
-		publishedVersion = version
-		return nil
-	})
-	if err != nil {
-		log.Fatalf("refusing publish: %v", err)
-	}
 
-	log.Printf("Published %s branch at %s", publishBranch, secondCommit)
-	log.Printf("  root module %s", publishedVersion)
-	if publishGoOnly {
-		log.Print("  go-only update: existing lib submodule versions retained")
-	} else {
-		log.Printf("  lib submodules %s", libVersion)
+		if publishGoOnly {
+			log.Printf("First commit: %s, root module %s, existing lib versions retained", firstCommit[:12], rootVersion)
+		} else {
+			log.Printf("First commit: %s, root module %s, lib submodules %s", firstCommit[:12], rootVersion, libVersion)
+		}
+
+		// === Step 2: Generate and push all package ===
+		log.Print("Step 2: Generating all package...")
+
+		libDirectory := filepath.Join(temporaryDirectory, "lib")
+		if len(allTargets) == 0 {
+			return fmt.Errorf("no lib directories found")
+		}
+
+		if err := generateAllPackage(temporaryDirectory, modulePath, rootVersion, allTargets, libVersions); err != nil {
+			return fmt.Errorf("generate all package: %w", err)
+		}
+
+		// Pin every refreshed lib submodule at the root module version it is published with. The submodules
+		// do not import the root module, but a consumer that fetches a lib module alone then still sees
+		// which binding release it belongs to. A go-only update leaves every lib module exactly as it
+		// was published: changing a go.mod inside an already versioned module would mutate its identity.
+		if publishGoOnly {
+			log.Print("Go-only publish: keeping all existing lib submodule files and versions")
+		} else {
+			if err := fixLibSubmoduleVersions(libDirectory, refreshedTargets, rootVersion); err != nil {
+				return fmt.Errorf("fix refreshed lib submodule versions: %w", err)
+			}
+		}
+
+		allDirectory := filepath.Join(temporaryDirectory, "all")
+		if err := runGoModTidy(allDirectory, environment); err != nil {
+			return err
+		}
+
+		// tidy is allowed to choose versions; it is not allowed to choose a different one than the
+		// commit that was just pushed. If it did, the branch would advertise a revision it was not built
+		// from, which is exactly the situation that this step exists to rule out.
+		if err := assertSelectedVersion(allDirectory, environment, modulePath, rootVersion); err != nil {
+			return err
+		}
+
+		if err := runPublishCommand(temporaryDirectory, "git", "add", "-f", "-A"); err != nil {
+			return fmt.Errorf("stage generated all package: %w", err)
+		}
+		if err := runPublishCommand(temporaryDirectory, "git", "commit", "-m", fmt.Sprintf("Generate all package for %s", rootVersion)); err != nil {
+			return fmt.Errorf("create generated publication commit: %w", err)
+		}
+		secondCommitOutput, err := gitNativeIdentityOutput(temporaryDirectory, "rev-parse", "HEAD")
+		if err != nil {
+			return fmt.Errorf("resolve generated publication commit: %w", err)
+		}
+		secondCommit := strings.TrimSpace(string(secondCommitOutput))
+		if err := runPublishCommand(temporaryDirectory, "git", "push", "--force", "origin", "HEAD:refs/heads/"+stagingBranch); err != nil {
+			return fmt.Errorf("update generated staging ref %s: %w", stagingBranch, err)
+		}
+
+		var publishedVersion string
+		err = pushPublishedTreeWithArchiveAfterValidation(temporaryDirectory, publishBranch, expectedPreviousTip, archiveTag, func() error {
+			finalVersions, err := parseLibraryVersionsFromAllGoMod(filepath.Join(allDirectory, "go.mod"), modulePath)
+			if err != nil {
+				return fmt.Errorf("read final all/go.mod: %w", err)
+			}
+			if err := validateLibraryVersionMapping(allTargets, refreshedTargets, libVersion, previousVersions, finalVersions); err != nil {
+				return fmt.Errorf("final all/go.mod mapping: %w", err)
+			}
+			version, err := resolveModuleVersionChecked(temporaryDirectory, environment, modulePath, secondCommit)
+			if err != nil {
+				return err
+			}
+			publishedVersion = version
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("refusing publish: %w", err)
+		}
+
+		log.Printf("Published %s branch at %s", publishBranch, secondCommit)
+		log.Printf("  root module %s", publishedVersion)
+		if publishGoOnly {
+			log.Print("  go-only update: existing lib submodule versions retained")
+		} else {
+			log.Printf("  lib submodules %s", libVersion)
+		}
+		log.Printf("  native targets: %s", strings.Join(allTargets, " "))
+		if len(nativeChangeTargets) > 0 {
+			log.Printf("  declared native change targets verified changed: %s", strings.Join(nativeChangeTargets, " "))
+			log.Printf("  byte-identical native payloads retained: %s", strings.Join(generationReceipt.ByteIdenticalNativeTargets, " "))
+			log.Printf("  native generation receipt: %s (all five controlled lib modules refreshed with current-run identities)", nativeGenerationReceiptPath)
+		} else if len(refreshedTargets) > 0 {
+			log.Printf("  rebuilt in this run: %s", strings.Join(refreshedTargets, " "))
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
-	log.Printf("  native targets: %s", strings.Join(allTargets, " "))
-	if len(nativeChangeTargets) > 0 {
-		log.Printf("  declared native change targets verified changed: %s", strings.Join(nativeChangeTargets, " "))
-		log.Printf("  byte-identical native payloads retained: %s", strings.Join(generationReceipt.ByteIdenticalNativeTargets, " "))
-		log.Printf("  native generation receipt: %s (all five controlled lib modules refreshed with current-run identities)", nativeGenerationReceiptPath)
-	} else if len(refreshedTargets) > 0 {
-		log.Printf("  rebuilt in this run: %s", strings.Join(refreshedTargets, " "))
-	}
+	return nil
 }
 
 // parsePublishTargets reads the explicit list of lib directories refreshed by this publish.
@@ -537,13 +657,9 @@ type controlledArtifactManifest struct {
 }
 
 func validateControlledArtifactManifest(manifestPath, projectRoot, expectedCommit string) error {
-	raw, err := os.ReadFile(manifestPath)
+	manifest, err := readControlledArtifactManifest(manifestPath)
 	if err != nil {
-		return fmt.Errorf("read manifest: %w", err)
-	}
-	var manifest controlledArtifactManifest
-	if err := json.Unmarshal(raw, &manifest); err != nil {
-		return fmt.Errorf("decode manifest: %w", err)
+		return err
 	}
 	if manifest.SchemaVersion != 1 {
 		return fmt.Errorf("unsupported schema_version %d", manifest.SchemaVersion)
@@ -578,6 +694,12 @@ func validateControlledArtifactManifest(manifestPath, projectRoot, expectedCommi
 		if artifact.Artifact != wantArtifact {
 			return fmt.Errorf("target %s names artifact %q, want %q", artifact.Target, artifact.Artifact, wantArtifact)
 		}
+		expectedFiles := expectedControlledArtifactFileSet(artifact.Target)
+		for relative := range artifact.Files {
+			if !expectedFiles[relative] {
+				return fmt.Errorf("target %s artifact has unexpected extra file %s", artifact.Target, relative)
+			}
+		}
 		requiredNative, ok := artifact.Files[controlledNativeFiles[artifact.Target]]
 		if !ok {
 			return fmt.Errorf("target %s is a partial artifact: missing required native payload %s", artifact.Target, controlledNativeFiles[artifact.Target])
@@ -610,6 +732,9 @@ func validateControlledArtifactManifest(manifestPath, projectRoot, expectedCommi
 				return fmt.Errorf("target %s file %s has invalid sha256 %q", artifact.Target, relative, recorded.SHA256)
 			}
 			path := filepath.Join(projectRoot, filepath.FromSlash(relative))
+			if _, err := lstatRegularFileWithoutSymlinkComponents(projectRoot, relative); err != nil {
+				return fmt.Errorf("target %s is a partial artifact: cannot read %s as an ordinary regular file: %w", artifact.Target, relative, err)
+			}
 			contents, err := os.ReadFile(path)
 			if err != nil {
 				return fmt.Errorf("target %s is a partial artifact: cannot read %s: %w", artifact.Target, relative, err)
@@ -626,6 +751,24 @@ func validateControlledArtifactManifest(manifestPath, projectRoot, expectedCommi
 	for _, target := range controlledPublishTargets {
 		if !entered[target] {
 			return fmt.Errorf("manifest is missing required target %s", target)
+		}
+	}
+	firstShared := make(map[string]artifactManifestFile, len(controlledSharedNativeFiles))
+	firstSharedTarget := make(map[string]string, len(controlledSharedNativeFiles))
+	for _, artifact := range manifest.Artifacts {
+		for _, relative := range controlledSharedNativeFiles {
+			recorded, ok := artifact.Files[relative]
+			if !ok {
+				return fmt.Errorf("target %s artifact is missing shared header/binding %s", artifact.Target, relative)
+			}
+			if prior, seen := firstShared[relative]; seen {
+				if recorded != prior {
+					return fmt.Errorf("shared header/binding %s differs between target %s and %s; a merged generation must carry one consistent shared tree", relative, firstSharedTarget[relative], artifact.Target)
+				}
+				continue
+			}
+			firstShared[relative] = recorded
+			firstSharedTarget[relative] = artifact.Target
 		}
 	}
 	return nil
@@ -830,16 +973,6 @@ func publishEnvironment(directory, modulePath string) []string {
 	)
 }
 
-// resolveModuleVersion asks the go command for the canonical version of a commit, and fails the
-// publish when the commit cannot be resolved at all.
-func resolveModuleVersion(directory string, environment []string, modulePath, revision string) string {
-	version, err := resolveModuleVersionChecked(directory, environment, modulePath, revision)
-	if err != nil {
-		log.Fatal(err)
-	}
-	return version
-}
-
 func resolveModuleVersionChecked(directory string, environment []string, modulePath, revision string) (string, error) {
 	log.Printf("Resolving %s@%s...", modulePath, revision[:12])
 	command := exec.Command("go", "mod", "download", "-json", modulePath+"@"+revision)
@@ -884,6 +1017,27 @@ func remoteBranchTip(directory, branch string) (string, error) {
 	return fields[0], nil
 }
 
+func remoteTagTip(directory, tag string) (string, error) {
+	command := exec.Command("git", "ls-remote", "--tags", "--refs", "origin", "refs/tags/"+tag)
+	command.Dir = directory
+	output, err := command.Output()
+	if err != nil {
+		return "", fmt.Errorf("git ls-remote tag %s: %w", tag, err)
+	}
+	fields := strings.Fields(string(output))
+	if len(fields) == 0 {
+		return "", nil
+	}
+	if len(fields) != 2 || fields[1] != "refs/tags/"+tag {
+		return "", fmt.Errorf("unexpected ls-remote output for tag %s: %q", tag, string(output))
+	}
+	return fields[0], nil
+}
+
+func archivePreviousTagName(branch, commit string) string {
+	return fmt.Sprintf("archive/%s-previous-%s", branch, commit[:12])
+}
+
 func validatePreviousPublishedTip(previousRef, previousCommit, publishBranch, expectedPreviousTip string) error {
 	if expectedPreviousTip != "" && previousCommit != expectedPreviousTip {
 		return fmt.Errorf("previous-ref %q is %s but origin/%s is %s; fetch/archive the actual published tip before publishing",
@@ -892,11 +1046,61 @@ func validatePreviousPublishedTip(previousRef, previousCommit, publishBranch, ex
 	return nil
 }
 
-// pushPublishedTreeAfterValidation is the only writer of the consuming branch.
-// It runs the final validation callback first, re-reads the old remote tip,
-// and then performs one lease-protected push. If validation fails, is
-// cancelled, or another writer moved the branch, official go does not change.
+// deletePublishedStagingRef removes the disposable fetchable ref used during
+// module-version resolution. It retries transient failures and returns an
+// error instead of exiting, so a failed publication never silently leaves the
+// staging ref behind.
+func deletePublishedStagingRef(directory, stagingBranch string) error {
+	var lastErr error
+	for attempt := 1; attempt <= 3; attempt++ {
+		command := exec.Command("git", "push", "origin", ":refs/heads/"+stagingBranch)
+		command.Dir = directory
+		output, err := command.CombinedOutput()
+		if err == nil {
+			return nil
+		}
+		lastErr = fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(output)))
+		if attempt < 3 {
+			time.Sleep(time.Duration(attempt) * time.Second)
+		}
+	}
+	return fmt.Errorf("could not delete staging ref %s after 3 attempts: %w", stagingBranch, lastErr)
+}
+
+// withPublishedStagingRef creates the temporary ref and guarantees its deletion
+// via defer on every body error. The publication body uses error-returning
+// helpers exclusively (never log.Fatal/os.Exit), so deferred cleanup always
+// runs on validation, generation, git, or final-push failure.
+func withPublishedStagingRef(projectRoot, workingDirectory, stagingBranch string, body func() error) (returnErr error) {
+	if err := runPublishCommand(workingDirectory, "git", "push", "--force", "origin", "HEAD:refs/heads/"+stagingBranch); err != nil {
+		return fmt.Errorf("push disposable staging ref %s: %w", stagingBranch, err)
+	}
+	defer func() {
+		if cleanupErr := deletePublishedStagingRef(projectRoot, stagingBranch); cleanupErr != nil {
+			if returnErr == nil {
+				returnErr = cleanupErr
+			} else {
+				returnErr = errors.Join(returnErr, cleanupErr)
+			}
+			return
+		}
+		log.Printf("cleaned up disposable staging ref %s", stagingBranch)
+	}()
+	return body()
+}
+
+// pushPublishedTreeAfterValidation is the legacy no-archive spelling retained
+// for the existing go-only unit tests and callers.
 func pushPublishedTreeAfterValidation(directory, publishBranch, expectedPreviousTip string, validate func() error) error {
+	return pushPublishedTreeWithArchiveAfterValidation(directory, publishBranch, expectedPreviousTip, "", validate)
+}
+
+// pushPublishedTreeWithArchiveAfterValidation is the only writer of the
+// consuming branch. It runs the final validation callback first, re-reads the
+// old remote tip, then performs one push. When an archive tag is required it
+// is included in the same --atomic push as the branch update: neither ref is
+// created unless the final validation, lease check, and both updates succeed.
+func pushPublishedTreeWithArchiveAfterValidation(directory, publishBranch, expectedPreviousTip, archiveTag string, validate func() error) error {
 	if validate != nil {
 		if err := validate(); err != nil {
 			return err
@@ -909,8 +1113,19 @@ func pushPublishedTreeAfterValidation(directory, publishBranch, expectedPrevious
 	if currentTip != expectedPreviousTip {
 		return fmt.Errorf("published tip changed from %q to %q while staging; refusing to overwrite newer work", expectedPreviousTip, currentTip)
 	}
-	command := exec.Command("git", "push", "--force-with-lease=refs/heads/"+publishBranch+":"+expectedPreviousTip,
+	pushArgs := []string{"push"}
+	if archiveTag != "" {
+		if expectedPreviousTip == "" {
+			return fmt.Errorf("cannot archive previous published tip without a baseline commit")
+		}
+		pushArgs = append(pushArgs, "--atomic")
+	}
+	pushArgs = append(pushArgs, "--force-with-lease=refs/heads/"+publishBranch+":"+expectedPreviousTip,
 		"origin", "HEAD:refs/heads/"+publishBranch)
+	if archiveTag != "" {
+		pushArgs = append(pushArgs, expectedPreviousTip+":refs/tags/"+archiveTag)
+	}
+	command := exec.Command("git", pushArgs...)
 	command.Dir = directory
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
@@ -925,32 +1140,40 @@ func formatPseudoVersion(commitTime time.Time, commitHash string) string {
 	return fmt.Sprintf("v0.0.0-%s-%s", timestamp, commitHash[:12])
 }
 
-func getCommitTime(directory, commitHash string) time.Time {
-	output := runCommandOutput(directory, "git", "show", "-s", "--format=%cI", commitHash)
-	t, err := time.Parse(time.RFC3339, strings.TrimSpace(output))
+func getCommitTime(directory, commitHash string) (time.Time, error) {
+	output, err := gitNativeIdentityOutput(directory, "show", "-s", "--format=%cI", commitHash)
 	if err != nil {
-		log.Fatalf("failed to parse commit time: %v", err)
+		return time.Time{}, fmt.Errorf("read commit time for %s: %w", commitHash, err)
 	}
-	return t
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(string(output)))
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to parse commit time: %w", err)
+	}
+	return t, nil
 }
 
-func generateAllPackage(directory, modulePath, rootVersion string, targets []string, libVersions map[string]string) {
+func generateAllPackage(directory, modulePath, rootVersion string, targets []string, libVersions map[string]string) error {
 	allDirectory := filepath.Join(directory, "all")
 	err := os.MkdirAll(allDirectory, 0o755)
 	if err != nil {
-		log.Fatalf("failed to create all directory: %v", err)
+		return fmt.Errorf("failed to create all directory: %w", err)
 	}
 
-	generateAllGoMod(allDirectory, modulePath, rootVersion, targets, libVersions)
+	if err := generateAllGoMod(allDirectory, modulePath, rootVersion, targets, libVersions); err != nil {
+		return err
+	}
 
 	for _, targetName := range targets {
-		generatePlatformImportFile(allDirectory, modulePath, targetName)
+		if err := generatePlatformImportFile(allDirectory, modulePath, targetName); err != nil {
+			return err
+		}
 	}
 
 	log.Printf("Generated all package with %d platforms", len(targets))
+	return nil
 }
 
-func generateAllGoMod(allDirectory, modulePath, rootVersion string, targets []string, libVersions map[string]string) {
+func generateAllGoMod(allDirectory, modulePath, rootVersion string, targets []string, libVersions map[string]string) error {
 	var builder strings.Builder
 	builder.WriteString("module " + modulePath + "/all\n\n")
 	builder.WriteString("go 1.20\n\n")
@@ -959,7 +1182,7 @@ func generateAllGoMod(allDirectory, modulePath, rootVersion string, targets []st
 	for _, targetName := range targets {
 		version, ok := libVersions[targetName]
 		if !ok || version == "" {
-			log.Fatalf("no published version for lib/%s", targetName)
+			return fmt.Errorf("no published version for lib/%s", targetName)
 		}
 		fmt.Fprintf(&builder, "\t%s/lib/%s %s\n", modulePath, targetName, version)
 	}
@@ -968,12 +1191,16 @@ func generateAllGoMod(allDirectory, modulePath, rootVersion string, targets []st
 	goModPath := filepath.Join(allDirectory, "go.mod")
 	err := os.WriteFile(goModPath, []byte(builder.String()), 0o644)
 	if err != nil {
-		log.Fatalf("failed to write go.mod: %v", err)
+		return fmt.Errorf("failed to write go.mod: %w", err)
 	}
+	return nil
 }
 
-func generatePlatformImportFile(allDirectory, modulePath, targetName string) {
-	buildTag := getBuildTagForTarget(targetName)
+func generatePlatformImportFile(allDirectory, modulePath, targetName string) error {
+	buildTag, err := getBuildTagForTarget(targetName)
+	if err != nil {
+		return err
+	}
 	packageName := strings.ReplaceAll(targetName, "-", "_")
 
 	content := fmt.Sprintf(`//go:build %s
@@ -988,19 +1215,20 @@ import (
 
 	fileName := packageName + ".go"
 	filePath := filepath.Join(allDirectory, fileName)
-	err := os.WriteFile(filePath, []byte(content), 0o644)
+	err = os.WriteFile(filePath, []byte(content), 0o644)
 	if err != nil {
-		log.Fatalf("failed to write %s: %v", fileName, err)
+		return fmt.Errorf("failed to write %s: %w", fileName, err)
 	}
+	return nil
 }
 
 // getBuildTagForTarget returns the build tag for a given target directory name.
 // Directory names follow the pattern: {platform}_{goarch}[_simulator][_musl]
 // where platform is goos (linux, darwin, windows, android) or tvos/ios for Apple platforms.
-func getBuildTagForTarget(targetName string) string {
+func getBuildTagForTarget(targetName string) (string, error) {
 	parts := strings.Split(targetName, "_")
 	if len(parts) < 2 {
-		log.Fatalf("invalid target name: %s", targetName)
+		return "", fmt.Errorf("invalid target name: %s", targetName)
 	}
 
 	goos := parts[0]
@@ -1045,45 +1273,56 @@ func getBuildTagForTarget(targetName string) string {
 			}
 		}
 
-		return strings.Join(tagParts, " && ")
+		return strings.Join(tagParts, " && "), nil
 	}
 
 	if isMusl {
-		return fmt.Sprintf("%s && !android && %s && with_musl", goos, goarch)
+		return fmt.Sprintf("%s && !android && %s && with_musl", goos, goarch), nil
 	}
 
 	if goos == "linux" {
-		return fmt.Sprintf("%s && !android && %s && !with_musl", goos, goarch)
+		return fmt.Sprintf("%s && !android && %s && !with_musl", goos, goarch), nil
 	}
 
 	if goos == "darwin" {
-		return fmt.Sprintf("%s && !ios && %s", goos, goarch)
+		return fmt.Sprintf("%s && !ios && %s", goos, goarch), nil
 	}
 
 	// Windows: purego only
 	if goos == "windows" {
-		return fmt.Sprintf("%s && %s && with_purego", goos, goarch)
+		return fmt.Sprintf("%s && %s && with_purego", goos, goarch), nil
 	}
 
-	return fmt.Sprintf("%s && %s", goos, goarch)
+	return fmt.Sprintf("%s && %s", goos, goarch), nil
 }
 
 // publishCommand and publishCommandOutput run a command with the environment publishing needs. They
 // stay in this file because the build cache is keyed by the other command sources: publishing must not
 // invalidate the toolchain and build caches of the platforms it ships.
-func publishCommand(directory string, environment []string, name string, args ...string) {
+func runPublishCommand(directory, name string, args ...string) error {
+	command := exec.Command(name, args...)
+	command.Dir = directory
+	command.Stdout = os.Stdout
+	command.Stderr = os.Stderr
+	if err := command.Run(); err != nil {
+		return fmt.Errorf("command failed: %s %s: %w", name, strings.Join(args, " "), err)
+	}
+	return nil
+}
+
+func publishCommand(directory string, environment []string, name string, args ...string) error {
 	command := exec.Command(name, args...)
 	command.Dir = directory
 	command.Env = environment
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
-	err := command.Run()
-	if err != nil {
-		log.Fatalf("command failed: %s %s: %v", name, strings.Join(args, " "), err)
+	if err := command.Run(); err != nil {
+		return fmt.Errorf("command failed: %s %s: %w", name, strings.Join(args, " "), err)
 	}
+	return nil
 }
 
-func publishCommandOutput(directory string, environment []string, name string, args ...string) string {
+func publishCommandOutput(directory string, environment []string, name string, args ...string) (string, error) {
 	command := exec.Command(name, args...)
 	command.Dir = directory
 	command.Env = environment
@@ -1092,24 +1331,29 @@ func publishCommandOutput(directory string, environment []string, name string, a
 	command.Stderr = os.Stderr
 	err := command.Run()
 	if err != nil {
-		log.Fatalf("command failed: %s %s: %v", name, strings.Join(args, " "), err)
+		return "", fmt.Errorf("command failed: %s %s: %w", name, strings.Join(args, " "), err)
 	}
-	return stdout.String()
+	return stdout.String(), nil
 }
 
-func runGoModTidy(directory string, environment []string) {
+func runGoModTidy(directory string, environment []string) error {
 	log.Printf("Running go mod tidy in %s with GOPROXY=direct...", directory)
-	publishCommand(directory, environment, "go", "mod", "tidy")
+	return publishCommand(directory, environment, "go", "mod", "tidy")
 }
 
 // assertSelectedVersion fails the publish when the module graph did not end up on the commit that was
 // pushed. It reads the selected version only; it never rewrites go.mod to make the check pass.
-func assertSelectedVersion(directory string, environment []string, modulePath, expected string) {
-	selected := strings.TrimSpace(publishCommandOutput(directory, environment, "go", "list", "-m", "-f", "{{.Version}}", modulePath))
+func assertSelectedVersion(directory string, environment []string, modulePath, expected string) error {
+	output, err := publishCommandOutput(directory, environment, "go", "list", "-m", "-f", "{{.Version}}", modulePath)
+	if err != nil {
+		return err
+	}
+	selected := strings.TrimSpace(output)
 	if selected != expected {
-		log.Fatalf("go mod tidy resolved %s to %s, but this run published %s", modulePath, selected, expected)
+		return fmt.Errorf("go mod tidy resolved %s to %s, but this run published %s", modulePath, selected, expected)
 	}
 	log.Printf("go mod tidy kept %s at %s", modulePath, selected)
+	return nil
 }
 
 // changedLibraryTargets lists the lib/<target> directories that the staged commit changes, i.e. the
@@ -1337,7 +1581,7 @@ func materializeValidatedGoOnlyCandidate(directory, previousRef string, requeste
 	return candidate, cleanup, nil
 }
 
-func fixLibSubmoduleVersions(libDirectory string, targets []string, version string) {
+func fixLibSubmoduleVersions(libDirectory string, targets []string, version string) error {
 	log.Printf("Fixing lib submodule versions to %s...", version)
 	for _, targetName := range targets {
 		submoduleDirectory := filepath.Join(libDirectory, targetName)
@@ -1351,7 +1595,7 @@ func fixLibSubmoduleVersions(libDirectory string, targets []string, version stri
 		// Check if this submodule depends on main module
 		content, err := os.ReadFile(goModPath)
 		if err != nil {
-			log.Fatalf("failed to read %s: %v", goModPath, err)
+			return fmt.Errorf("failed to read %s: %w", goModPath, err)
 		}
 
 		if !strings.Contains(string(content), "github.com/sagernet/cronet-go") {
@@ -1359,7 +1603,10 @@ func fixLibSubmoduleVersions(libDirectory string, targets []string, version stri
 		}
 
 		// Force correct version
-		runCommand(submoduleDirectory, "go", "mod", "edit", "-require=github.com/sagernet/cronet-go@"+version)
+		if err := runPublishCommand(submoduleDirectory, "go", "mod", "edit", "-require=github.com/sagernet/cronet-go@"+version); err != nil {
+			return err
+		}
 		log.Printf("  Fixed lib/%s", targetName)
 	}
+	return nil
 }

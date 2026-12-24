@@ -77,7 +77,7 @@ func TestNativeWorkflowGatesOnCompleteIdentityAndDoesNotCancel(t *testing.T) {
 		"needs.plan.outputs.build_native != 'true'",
 		"needs.plan.outputs.go_changed == 'true'",
 		"CGO_ENABLED=0 go test -tags with_purego -run '^$' ./...",
-		"go test -count=1 ./cmd/build-naive",
+		"go test -count=1 -timeout 15m ./cmd/build-naive",
 		"TestWriterGeometryFitsTheCeiling",
 	} {
 		if !strings.Contains(lightweight, required) {
@@ -119,8 +119,8 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 	if strings.Contains(publish, "github.event_name == 'push'") {
 		t.Error("push must never reach a publish/validate job")
 	}
-	if strings.Count(publish, "if: inputs.publish && !inputs.go_only") != 3 {
-		t.Errorf("go-only preflight still has unguarded write step; expected three publish-only conditions")
+	if got := strings.Count(publish, "if: inputs.publish && !inputs.go_only && inputs.native_change_targets == ''"); got != 2 {
+		t.Errorf("publish-only configure/record gates for the non-declared path = %d, want 2; declared native refresh must be preflight-only", got)
 	}
 	apple := workflowJobText(t, workflow, "validate-go-only-apple")
 	for _, required := range []string{
@@ -145,7 +145,8 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 	for _, required := range []string{
 		"needs: [plan, publish, validate-go-only-apple]",
 		"always() && !cancelled()",
-		"inputs.publish && inputs.go_only && inputs.profile == 'jiejiebox'",
+		"inputs.publish && !inputs.dry_run && inputs.profile == 'jiejiebox'",
+		"&& (inputs.go_only || inputs.native_change_targets != '')",
 		"needs.publish.result == 'success'",
 		"needs['validate-go-only-apple'].result == 'success'",
 		"pattern: e07-link-reports-*",
@@ -157,11 +158,11 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 			t.Errorf("go-only final writer is missing mandatory gate %q", required)
 		}
 	}
-	if strings.Count(publish, "if: inputs.go_only") < 5 {
-		t.Error("go-only preflight link/upload steps are not wired for both validation and real publish")
+	if got := strings.Count(publish, "if: inputs.go_only || inputs.native_change_targets != ''"); got < 5 {
+		t.Errorf("Ubuntu native link/upload gates = %d, want at least 5", got)
 	}
-	if got := strings.Count(workflow, "if: inputs.seed_upgrade != true"); got != 5 {
-		t.Errorf("native build cache bypass for seed-upgrade = %d, want 5", got)
+	if got := strings.Count(workflow, "if: inputs.seed_upgrade != true && (github.event_name != 'workflow_dispatch' || inputs.native_change_targets == '')"); got != 5 {
+		t.Errorf("native whole-package build cache bypass for seed-upgrade and declared refresh = %d, want 5", got)
 	}
 	if got := strings.Count(workflow, "--seed-upgrade=${{ inputs.seed_upgrade || 'false' }}"); got != 5 {
 		t.Errorf("seed-upgrade record wiring = %d, want 5", got)

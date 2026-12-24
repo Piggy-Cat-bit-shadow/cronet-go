@@ -259,7 +259,11 @@ func TestExplicitNativeRefreshRejectsZeroChangesAndDefaultRuleStillRejects(t *te
 func TestExplicitNativeRefreshRejectsMissingProductionEvidence(t *testing.T) {
 	t.Run("missing native payload", func(t *testing.T) {
 		directory, evidencePath := setupDeclaredNativeRefreshFixture(t, "darwin_arm64", "ios_arm64")
-		if err := os.Remove(filepath.Join(directory, filepath.FromSlash(controlledNativeFiles["ios_arm64"]))); err != nil {
+		path := filepath.Join(directory, filepath.FromSlash(controlledNativeFiles["ios_arm64"]))
+		if err := runTestCommand(directory, "git", "rm", "--cached", "-f", "--", controlledNativeFiles["ios_arm64"]); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(path); err != nil {
 			t.Fatal(err)
 		}
 		_, err := validateExplicitNativeRefreshEvidence(directory, "go", []string{"darwin_arm64", "ios_arm64"},
@@ -582,26 +586,67 @@ func TestDeclaredNativeRefreshWorkflowSchemaIsExplicitAndDryRunNonWriting(t *tes
 		"&& (inputs.publish || inputs.validate_only || inputs.dry_run)",
 		"if: inputs.publish || inputs.validate_only || inputs.dry_run",
 		"NATIVE_CHANGE_TARGETS: ${{ inputs.native_change_targets }}",
-		"DRY_RUN: ${{ inputs.dry_run }}",
 		`if [ -n "${NATIVE_CHANGE_TARGETS:-}" ]; then`,
 		`extra+=(--native-change-targets "${NATIVE_CHANGE_TARGETS}")`,
-		`if [ "${DRY_RUN:-}" = "true" ]; then`,
-		"extra+=(--dry-run)",
+		`extra+=(--dry-run --candidate-dir "${RUNNER_TEMP}/e07-candidate")`,
+		`extra+=(--candidate-identity-output "${RUNNER_TEMP}/e07-candidate-identity.json")`,
+		"if: inputs.go_only || inputs.native_change_targets != ''",
+		"Upload the validated artifact manifest for cross-platform checks",
+		"Check candidate Go link/ABI for Android",
+		"Check candidate Go link/ABI for Windows purego",
 	} {
 		if !strings.Contains(publishJob, required) {
 			t.Errorf("publish job missing declared-refresh/dry-run wiring %q", required)
 		}
 	}
-	if got := strings.Count(publishJob, "if: inputs.publish && !inputs.go_only"); got != 3 {
-		t.Errorf("publish-only configure/archive/record write gates = %d, want 3; dry_run must not reach a writer", got)
+	if got := strings.Count(publishJob, "if: inputs.publish && !inputs.go_only && inputs.native_change_targets == ''"); got != 2 {
+		t.Errorf("publish-only configure/record gates for non-declared path = %d, want 2; declared refresh must be preflight-only", got)
 	}
 	if strings.Contains(publishJob, "if: inputs.dry_run") || strings.Contains(publishJob, "|| inputs.dry_run &&") {
 		t.Error("dry_run must not open a separate write-capable step")
 	}
-	for _, job := range []string{"validate-go-only-apple", "publish-go-only", "consume"} {
-		if block := workflowJobText(t, workflow, job); strings.Contains(block, "dry_run") {
-			t.Errorf("%s must not run for a normal-refresh dry_run", job)
+	if strings.Contains(publishJob, "Archive the previous published tip") || strings.Contains(publishJob, "git push origin") {
+		t.Error("preflight publish job must not write archive or go refs before link validation")
+	}
+	appleJob := workflowJobText(t, workflow, "validate-go-only-apple")
+	for _, required := range []string{
+		"&& (inputs.go_only || inputs.native_change_targets != '')",
+		"needs.publish.result == 'success'",
+		"run-id: ${{ inputs.reuse_run_id || github.run_id }}",
+		"Validate and materialize the go-only candidate",
+		"Validate and materialize the declared native refresh candidate",
+		`--native-change-targets "${NATIVE_CHANGE_TARGETS}"`,
+		`--dry-run --candidate-dir "${RUNNER_TEMP}/e07-candidate"`,
+		`--candidate-identity-output "${RUNNER_TEMP}/e07-candidate-identity.json"`,
+		"check-native-link.sh darwin_arm64 darwin arm64 test",
+		"check-native-link.sh ios_arm64 ios arm64 ios-c-archive",
+	} {
+		if !strings.Contains(appleJob, required) {
+			t.Errorf("Apple validation job missing declared native refresh link-gate wiring %q", required)
 		}
+	}
+	writerJob := workflowJobText(t, workflow, "publish-go-only")
+	for _, required := range []string{
+		"needs: [plan, publish, validate-go-only-apple]",
+		"inputs.publish && !inputs.dry_run && inputs.profile == 'jiejiebox'",
+		"&& (inputs.go_only || inputs.native_change_targets != '')",
+		"needs.publish.result == 'success'",
+		"needs['validate-go-only-apple'].result == 'success'",
+		"pattern: e07-link-reports-*",
+		"merge-multiple: true",
+		"Publish go-only only after all link/ABI receipts succeed",
+		"Publish declared native refresh only after all link/ABI receipts succeed",
+		`--native-change-targets "${NATIVE_CHANGE_TARGETS}"`,
+		`--link-report-dir "${GITHUB_WORKSPACE}/link-reports"`,
+		"NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id || github.run_id }}",
+		"Configure git",
+	} {
+		if !strings.Contains(writerJob, required) {
+			t.Errorf("gated final writer missing declared native refresh wiring %q", required)
+		}
+	}
+	if block := workflowJobText(t, workflow, "consume"); strings.Contains(block, "dry_run") {
+		t.Error("consume must not run for a normal-refresh dry_run")
 	}
 	// The new raw string input appears only in env bindings, never directly in
 	// a run script; the dry_run boolean is likewise consumed from env.
@@ -610,5 +655,38 @@ func TestDeclaredNativeRefreshWorkflowSchemaIsExplicitAndDryRunNonWriting(t *tes
 			!strings.Contains(line, ": ${{") {
 			t.Errorf("raw native_change_targets/dry_run expression is interpolated outside an env binding: %s", line)
 		}
+	}
+}
+
+func TestDeclaredNativeRefreshDisablesWholeBuildCacheForAllProducers(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "naive-build.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflow := string(raw)
+	const bypass = "if: inputs.seed_upgrade != true && (github.event_name != 'workflow_dispatch' || inputs.native_change_targets == '')"
+	if got := strings.Count(workflow, bypass); got != 5 {
+		t.Fatalf("whole-package build cache bypass for seed/explicit/dry-run = %d, want 5", got)
+	}
+	for _, job := range []string{"linux", "darwin", "windows", "android", "linux-musl"} {
+		block := workflowJobText(t, workflow, job)
+		if !strings.Contains(block, "id: build-cache") || !strings.Contains(block, bypass) {
+			t.Errorf("%s does not bypass its whole-package build cache for explicit/dry-run refresh", job)
+		}
+		if !strings.Contains(block, "if: steps.build-cache.outputs.cache-hit != 'true'") {
+			t.Errorf("%s Build is not conditional on the (bypassed) package cache step", job)
+		}
+	}
+	// An existing cache must not make a declared refresh reuse old outputs: the
+	// cache action is skipped (its output is empty) and Build remains enabled.
+	darwin := workflowJobText(t, workflow, "darwin")
+	if strings.Contains(darwin, "steps.build-cache.outputs.cache-hit == 'true'") {
+		t.Error("darwin must not skip Build on a cache-hit=true path")
+	}
+	// ccache/sccache are compiler accelerators, not the whole native output; they
+	// remain available when the package cache step is intentionally skipped.
+	if !strings.Contains(darwin, "if: steps.build-cache.outputs.cache-hit != 'true'\n        run: ccache -z") ||
+		!strings.Contains(workflowJobText(t, workflow, "windows"), "Cache sccache files") {
+		t.Error("compiler caches should remain available while whole-package cache is bypassed")
 	}
 }

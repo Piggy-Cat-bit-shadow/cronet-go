@@ -899,7 +899,6 @@ func TestNaiveBuildWorkflowCannotAutoPublishWideProfile(t *testing.T) {
 		"inputs.profile == 'jiejiebox'",
 		"--artifact-manifest cronet-artifacts-manifest.json",
 		`--targets "android_arm64,android_amd64,windows_amd64,darwin_arm64,ios_arm64"`,
-		"Archive the previous published tip",
 		"Verify the reusable artifacts came from the same native inputs",
 	} {
 		if !strings.Contains(publishJob, required) {
