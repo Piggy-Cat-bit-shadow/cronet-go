@@ -223,7 +223,6 @@ func publish() error {
 	}
 
 	temporaryDirectory := ""
-	keepCandidateDirectory := false
 	retainedCandidateDirectory := publishDryRun && strings.TrimSpace(publishCandidateDir) != ""
 	if retainedCandidateDirectory {
 		candidateDirectory, err := filepath.Abs(strings.TrimSpace(publishCandidateDir))
@@ -236,24 +235,10 @@ func publish() error {
 		if err != nil {
 			return fmt.Errorf("failed to create temp dir: %v", err)
 		}
-		if err := os.Remove(temporaryDirectory); err != nil {
-			return fmt.Errorf("prepare temporary worktree path: %v", err)
-		}
 	}
-	worktreeCreated := false
-	defer func() {
-		if keepCandidateDirectory || !worktreeCreated {
-			return
-		}
-		if err := removeCandidateWorktree(projectRoot, temporaryDirectory); err != nil {
-			log.Printf("warning: could not remove temporary worktree %s: %v", temporaryDirectory, err)
-		}
-	}()
-
-	if err := addOwnedCandidateWorktree(projectRoot, temporaryDirectory); err != nil {
+	if err := runPublishCommand(projectRoot, "git", "worktree", "add", temporaryDirectory, "HEAD"); err != nil {
 		return fmt.Errorf("create staging worktree: %w", err)
 	}
-	worktreeCreated = true
 
 	// === Step 1: Push main module + lib submodules ===
 	log.Print("Step 1: Publishing main module and lib submodules...")
@@ -381,7 +366,6 @@ func publish() error {
 					return fmt.Errorf("refusing dry-run: link reports do not all prove the same frozen candidate: %v", err)
 				}
 			}
-			keepCandidateDirectory = strings.TrimSpace(publishCandidateDir) != ""
 			raw, err := json.MarshalIndent(generationReceipt, "", "  ")
 			if err != nil {
 				return fmt.Errorf("refusing dry-run: cannot encode native generation receipt: %v", err)
@@ -1559,9 +1543,7 @@ func gitBlobAtRef(directory, ref, relativePath string) ([]byte, error) {
 // snapshot refs around the operation.
 func materializeValidatedGoOnlyCandidate(directory, previousRef string, requestedTargets []string, candidateDirectory string) (string, func(), error) {
 	candidate := candidateDirectory
-	retained := strings.TrimSpace(candidate) != ""
-	cleanup := func() {}
-	if !retained {
+	if strings.TrimSpace(candidate) == "" {
 		path, err := os.MkdirTemp("", "cronet-go-validate-only-")
 		if err != nil {
 			return "", nil, err
@@ -1570,17 +1552,18 @@ func materializeValidatedGoOnlyCandidate(directory, previousRef string, requeste
 			return "", nil, err
 		}
 		candidate = path
-		cleanup = func() {
-			if err := removeCandidateWorktree(directory, candidate); err != nil {
-				log.Printf("warning: could not remove temporary candidate worktree %s: %v", candidate, err)
-			}
-		}
 	} else {
 		absolute, err := filepath.Abs(candidate)
 		if err != nil {
 			return "", nil, err
 		}
 		candidate = absolute
+		if _, err := os.Lstat(candidate); !os.IsNotExist(err) {
+			if err == nil {
+				return "", nil, fmt.Errorf("candidate directory %s already exists", candidate)
+			}
+			return "", nil, err
+		}
 	}
 	runGit := func(args ...string) error {
 		command := exec.Command("git", args...)
@@ -1591,17 +1574,9 @@ func materializeValidatedGoOnlyCandidate(directory, previousRef string, requeste
 		}
 		return nil
 	}
-	if err := addOwnedCandidateWorktree(directory, candidate); err != nil {
+	if err := runGit("worktree", "add", "--detach", candidate, "HEAD"); err != nil {
 		return "", nil, err
 	}
-	failed := true
-	defer func() {
-		if failed {
-			if err := removeCandidateWorktree(directory, candidate); err != nil {
-				log.Printf("warning: could not remove failed candidate worktree %s: %v", candidate, err)
-			}
-		}
-	}()
 	if err := runGit("-C", candidate, "restore", "--source="+previousRef, "--staged", "--worktree", "--", "lib", "all", "include", "include_cgo.go"); err != nil {
 		return "", nil, err
 	}
@@ -1621,11 +1596,7 @@ func materializeValidatedGoOnlyCandidate(directory, previousRef string, requeste
 	if err := validateGoOnlyStagedTree(candidate, previousRef); err != nil {
 		return "", nil, err
 	}
-	failed = false
-	if retained {
-		return candidate, func() {}, nil
-	}
-	return candidate, cleanup, nil
+	return candidate, func() {}, nil
 }
 
 func fixLibSubmoduleVersions(libDirectory string, targets []string, version string) error {
