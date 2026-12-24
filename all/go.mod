@@ -3,7 +3,7 @@ module github.com/sagernet/cronet-go/all
 go 1.25.0
 
 require (
-	github.com/sagernet/cronet-go v0.0.1-143.0.7499.109-2.0.20261224152329-5cb02380d61d
+	github.com/sagernet/cronet-go v0.0.1-143.0.7499.109-2.0.20261224172335-e01869dd56bf
 	github.com/sagernet/cronet-go/lib/android_386 v0.0.0-20261210181843-05d39c3f300a
 	github.com/sagernet/cronet-go/lib/android_amd64 v0.0.0-20261224152329-5cb02380d61d
 	github.com/sagernet/cronet-go/lib/android_arm v0.0.0-20261210181843-05d39c3f300a
