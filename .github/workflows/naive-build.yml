@@ -102,13 +102,32 @@ jobs:
           go run ./cmd/build-naive native-identity classify \
             --event "$EVENT_NAME" --base "$base" --head HEAD >> "$GITHUB_OUTPUT"
       - id: plan
+        env:
+          INPUT_PROFILE: ${{ inputs.profile }}
+          INPUT_REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
+          INPUT_GO_ONLY: ${{ inputs.go_only }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_VALIDATE_ONLY: ${{ inputs.validate_only }}
+          INPUT_SEED_UPGRADE: ${{ inputs.seed_upgrade }}
+          INPUT_MACOS_RUNNER: ${{ inputs.macos_runner }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+          TRIGGER_REF: ${{ github.ref }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          profile="${{ inputs.profile }}"
+          profile="${INPUT_PROFILE:-}"
           if [ -z "$profile" ]; then profile=main; fi
+          case "$profile" in
+            main|jiejiebox|full) ;;
+            *) echo "unsupported profile: $profile" >&2; exit 1 ;;
+          esac
           echo "profile=$profile" >> "$GITHUB_OUTPUT"
           reuse=false
-          if [ -n "${{ inputs.reuse_run_id }}" ]; then
+          if [ -n "${INPUT_REUSE_RUN_ID:-}" ]; then
+            case "$INPUT_REUSE_RUN_ID" in
+              *[!0-9]*) echo "reuse_run_id must be a numeric run id" >&2; exit 1 ;;
+            esac
             reuse=true
             if [ "$profile" != jiejiebox ]; then
               echo "reuse_run_id is only supported with profile=jiejiebox" >&2
@@ -119,32 +138,32 @@ jobs:
             # build); a partial seed run fails here instead of silently rebuilding or publishing
             # a partial generation.
             for artifact in cronet-android-arm64 cronet-android-amd64 cronet-windows-amd64 cronet-darwin-arm64 cronet-ios-arm64; do
-              if ! GH_TOKEN="${{ github.token }}" gh api "repos/${{ github.repository }}/actions/runs/${{ inputs.reuse_run_id }}/artifacts?per_page=100" --jq ".artifacts[] | select(.name == \"$artifact\" and .expired == false) | .id" | grep -q .; then
-                echo "reuse_run_id=${{ inputs.reuse_run_id }} has no unexpired $artifact artifact; the all-target reuse needs all five" >&2
+              if ! gh api "repos/${REPOSITORY}/actions/runs/${INPUT_REUSE_RUN_ID}/artifacts?per_page=100" --jq ".artifacts[] | select(.name == \"$artifact\" and .expired == false) | .id" | grep -q .; then
+                echo "reuse_run_id=${INPUT_REUSE_RUN_ID} has no unexpired $artifact artifact; the all-target reuse needs all five" >&2
                 exit 1
               fi
             done
           fi
-          if [ "${{ inputs.validate_only }}" = "true" ]; then
-            if [ "${{ inputs.go_only }}" != "true" ] || [ "${{ inputs.publish }}" = "true" ] || [ "$profile" != "jiejiebox" ] || [ -z "${{ inputs.reuse_run_id }}" ]; then
+          if [ "${INPUT_VALIDATE_ONLY:-}" = "true" ]; then
+            if [ "${INPUT_GO_ONLY:-}" != "true" ] || [ "${INPUT_PUBLISH:-}" = "true" ] || [ "$profile" != "jiejiebox" ] || [ -z "${INPUT_REUSE_RUN_ID:-}" ]; then
               echo "validate_only requires go_only=true, publish=false, profile=jiejiebox and reuse_run_id (it must never write)" >&2
               exit 1
             fi
           fi
-          if [ "${{ inputs.go_only }}" = "true" ]; then
-            if [ "$profile" != "jiejiebox" ] || [ -z "${{ inputs.reuse_run_id }}" ] || { [ "${{ inputs.publish }}" != "true" ] && [ "${{ inputs.validate_only }}" != "true" ]; }; then
+          if [ "${INPUT_GO_ONLY:-}" = "true" ]; then
+            if [ "$profile" != "jiejiebox" ] || [ -z "${INPUT_REUSE_RUN_ID:-}" ] || { [ "${INPUT_PUBLISH:-}" != "true" ] && [ "${INPUT_VALIDATE_ONLY:-}" != "true" ]; }; then
               echo "go_only requires profile=jiejiebox, reuse_run_id, and publish=true or validate_only=true (no native rebuild)" >&2
               exit 1
             fi
           fi
-          if [ "${{ inputs.seed_upgrade }}" = "true" ]; then
-            if [ "$profile" != "jiejiebox" ] || [ "${{ inputs.publish }}" != "true" ] || [ -n "${{ inputs.reuse_run_id }}" ] || [ "${{ inputs.go_only }}" = "true" ] || [ "${{ inputs.validate_only }}" = "true" ]; then
+          if [ "${INPUT_SEED_UPGRADE:-}" = "true" ]; then
+            if [ "$profile" != "jiejiebox" ] || [ "${INPUT_PUBLISH:-}" != "true" ] || [ -n "${INPUT_REUSE_RUN_ID:-}" ] || [ "${INPUT_GO_ONLY:-}" = "true" ] || [ "${INPUT_VALIDATE_ONLY:-}" = "true" ]; then
               echo "seed_upgrade requires publish=true, profile=jiejiebox, no reuse_run_id, and neither go_only nor validate_only" >&2
               exit 1
             fi
           fi
-          if [ "${{ inputs.macos_runner }}" = "cronet-mac" ]; then
-            if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ github.ref }}" != "refs/heads/main" ]; then
+          if [ "${INPUT_MACOS_RUNNER:-}" = "cronet-mac" ]; then
+            if [ "${TRIGGER_EVENT:-}" != "workflow_dispatch" ] || [ "${TRIGGER_REF:-}" != "refs/heads/main" ]; then
               echo "cronet-mac is only allowed for workflow_dispatch on refs/heads/main" >&2
               exit 1
             fi
@@ -328,6 +347,9 @@ jobs:
 
   darwin:
     needs: plan
+    permissions:
+      actions: read
+      contents: read
     if: |
       needs.plan.outputs.build_native == 'true'
       && (needs.plan.outputs.profile != 'jiejiebox' || needs.plan.outputs.reuse != 'true')
@@ -1353,6 +1375,9 @@ jobs:
     # compiles Chromium or writes a ref. Its reports are mandatory for both
     # validate_only and a real go_only publication.
     needs: [plan, publish]
+    permissions:
+      actions: read
+      contents: read
     if: |
       always() && !cancelled()
       && inputs.go_only
@@ -1740,9 +1765,11 @@ jobs:
         if: github.event.inputs.version != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ github.event.inputs.version }}
+          BUILD_CHROMIUM_VERSION: ${{ steps.chromium.outputs.version }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
-          CHROMIUM_VERSION="${{ steps.chromium.outputs.version }}"
+          VERSION="${RELEASE_VERSION:-}"
+          CHROMIUM_VERSION="${BUILD_CHROMIUM_VERSION:-}"
 
           # Check if release exists
           if gh release view "$VERSION" &>/dev/null; then

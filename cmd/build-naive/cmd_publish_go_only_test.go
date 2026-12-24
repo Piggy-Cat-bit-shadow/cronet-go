@@ -223,10 +223,10 @@ func TestPublicGoOnlyModeIsOptInAndWorkflowWired(t *testing.T) {
 	}
 	plan := text[planStart:planEnd]
 	for _, required := range []string{
-		`if [ "${{ inputs.go_only }}" = "true" ]; then`,
-		`[ "$profile" != "jiejiebox" ] || [ -z "${{ inputs.reuse_run_id }}" ]`,
+		`if [ "${INPUT_GO_ONLY:-}" = "true" ]; then`,
+		`[ "$profile" != "jiejiebox" ] || [ -z "${INPUT_REUSE_RUN_ID:-}" ]`,
 		"go_only requires profile=jiejiebox, reuse_run_id, and publish=true or validate_only=true (no native rebuild)",
-		`if [ "${{ inputs.validate_only }}" = "true" ]; then`,
+		`if [ "${INPUT_VALIDATE_ONLY:-}" = "true" ]; then`,
 		"validate_only requires go_only=true, publish=false, profile=jiejiebox and reuse_run_id (it must never write)",
 	} {
 		if !strings.Contains(plan, required) {

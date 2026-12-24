@@ -266,15 +266,41 @@ func TestCronetMacIsExplicitTrustedMainDispatchOnly(t *testing.T) {
 		if !strings.Contains(block, guard) {
 			t.Errorf("%s is missing trusted-main-dispatch guard", job)
 		}
+		if !strings.Contains(block, "    permissions:\n      actions: read\n      contents: read\n") {
+			t.Errorf("%s must explicitly limit token to actions:read and contents:read", job)
+		}
+		if strings.Contains(block, "contents: write") {
+			t.Errorf("%s must not inherit contents:write", job)
+		}
 	}
+	plan := workflowJobText(t, workflow, "plan")
 	for _, required := range []string{
-		`if [ "${{ inputs.macos_runner }}" = "cronet-mac" ]; then`,
-		`[ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ github.ref }}" != "refs/heads/main" ]`,
+		"INPUT_MACOS_RUNNER: ${{ inputs.macos_runner }}",
+		"TRIGGER_EVENT: ${{ github.event_name }}",
+		"TRIGGER_REF: ${{ github.ref }}",
+		`if [ "${INPUT_MACOS_RUNNER:-}" = "cronet-mac" ]; then`,
+		`if [ "${TRIGGER_EVENT:-}" != "workflow_dispatch" ] || [ "${TRIGGER_REF:-}" != "refs/heads/main" ]; then`,
 		"cronet-mac is only allowed for workflow_dispatch on refs/heads/main",
 	} {
-		if !strings.Contains(workflow, required) {
+		if !strings.Contains(plan, required) {
 			t.Errorf("plan is missing early cronet-mac trust guard %q", required)
 		}
+	}
+	planStepStart := strings.Index(plan, "      - id: plan\n")
+	if planStepStart < 0 {
+		t.Fatal("cannot find plan step")
+	}
+	planStep := plan[planStepStart:]
+	runStart := strings.Index(planStep, "\n        run: |")
+	if runStart < 0 || strings.Contains(planStep[runStart:], "${{") {
+		t.Error("plan shell must consume event/input values from step env, never interpolate expressions into Bash")
+	}
+	if !strings.Contains(workflow, "permissions:\n  actions: read\n  contents: write\n") {
+		t.Error("workflow needs its existing top-level actions:read/contents:write for writers")
+	}
+	publishJob := workflowJobText(t, workflow, "publish")
+	if strings.Contains(publishJob, "    permissions:\n") {
+		t.Error("publish job must retain inherited contents:write")
 	}
 	push := strings.Index(workflow, "\n  push:\n")
 	pull := strings.Index(workflow, "\n  pull_request:\n")
