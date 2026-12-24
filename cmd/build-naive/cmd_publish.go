@@ -224,15 +224,11 @@ func publish() error {
 
 	temporaryDirectory := ""
 	keepCandidateDirectory := false
-	if publishDryRun && strings.TrimSpace(publishCandidateDir) != "" {
+	retainedCandidateDirectory := publishDryRun && strings.TrimSpace(publishCandidateDir) != ""
+	if retainedCandidateDirectory {
 		candidateDirectory, err := filepath.Abs(strings.TrimSpace(publishCandidateDir))
 		if err != nil {
 			return fmt.Errorf("resolve dry-run candidate directory: %w", err)
-		}
-		if _, err := os.Lstat(candidateDirectory); err == nil {
-			return fmt.Errorf("dry-run candidate directory %s already exists", candidateDirectory)
-		} else if !os.IsNotExist(err) {
-			return fmt.Errorf("stat dry-run candidate directory: %w", err)
 		}
 		temporaryDirectory = candidateDirectory
 	} else {
@@ -241,21 +237,26 @@ func publish() error {
 			return fmt.Errorf("failed to create temp dir: %v", err)
 		}
 	}
+	worktreeCreated := false
 	defer func() {
-		if keepCandidateDirectory {
+		if keepCandidateDirectory || !worktreeCreated {
 			return
 		}
-		cleanup := exec.Command("git", "worktree", "remove", "--force", temporaryDirectory)
-		cleanup.Dir = projectRoot
-		if output, err := cleanup.CombinedOutput(); err != nil {
-			log.Printf("warning: could not remove temporary worktree %s: %v (%s)", temporaryDirectory, err, strings.TrimSpace(string(output)))
+		if err := removeCandidateWorktree(projectRoot, temporaryDirectory); err != nil {
+			log.Printf("warning: could not remove temporary worktree %s: %v", temporaryDirectory, err)
 		}
-		os.RemoveAll(temporaryDirectory)
 	}()
 
-	if err := runPublishCommand(projectRoot, "git", "worktree", "add", temporaryDirectory, "HEAD"); err != nil {
-		return fmt.Errorf("create staging worktree: %w", err)
+	if retainedCandidateDirectory {
+		if err := addOwnedCandidateWorktree(projectRoot, temporaryDirectory); err != nil {
+			return fmt.Errorf("create staging worktree: %w", err)
+		}
+	} else {
+		if err := runPublishCommand(projectRoot, "git", "worktree", "add", temporaryDirectory, "HEAD"); err != nil {
+			return fmt.Errorf("create staging worktree: %w", err)
+		}
 	}
+	worktreeCreated = true
 
 	// === Step 1: Push main module + lib submodules ===
 	log.Print("Step 1: Publishing main module and lib submodules...")
@@ -1561,8 +1562,9 @@ func gitBlobAtRef(directory, ref, relativePath string) ([]byte, error) {
 // snapshot refs around the operation.
 func materializeValidatedGoOnlyCandidate(directory, previousRef string, requestedTargets []string, candidateDirectory string) (string, func(), error) {
 	candidate := candidateDirectory
+	retained := strings.TrimSpace(candidate) != ""
 	cleanup := func() {}
-	if strings.TrimSpace(candidate) == "" {
+	if !retained {
 		path, err := os.MkdirTemp("", "cronet-go-validate-only-")
 		if err != nil {
 			return "", nil, err
@@ -1572,10 +1574,9 @@ func materializeValidatedGoOnlyCandidate(directory, previousRef string, requeste
 		}
 		candidate = path
 		cleanup = func() {
-			command := exec.Command("git", "worktree", "remove", "--force", candidate)
-			command.Dir = directory
-			_ = command.Run()
-			_ = os.RemoveAll(candidate)
+			if err := removeCandidateWorktree(directory, candidate); err != nil {
+				log.Printf("warning: could not remove temporary candidate worktree %s: %v", candidate, err)
+			}
 		}
 	} else {
 		absolute, err := filepath.Abs(candidate)
@@ -1583,12 +1584,6 @@ func materializeValidatedGoOnlyCandidate(directory, previousRef string, requeste
 			return "", nil, err
 		}
 		candidate = absolute
-		if _, err := os.Stat(candidate); !os.IsNotExist(err) {
-			if err == nil {
-				return "", nil, fmt.Errorf("candidate directory %s already exists", candidate)
-			}
-			return "", nil, err
-		}
 	}
 	runGit := func(args ...string) error {
 		command := exec.Command("git", args...)
@@ -1599,13 +1594,15 @@ func materializeValidatedGoOnlyCandidate(directory, previousRef string, requeste
 		}
 		return nil
 	}
-	if err := runGit("worktree", "add", "--detach", candidate, "HEAD"); err != nil {
+	if err := addOwnedCandidateWorktree(directory, candidate); err != nil {
 		return "", nil, err
 	}
 	failed := true
 	defer func() {
 		if failed {
-			cleanup()
+			if err := removeCandidateWorktree(directory, candidate); err != nil {
+				log.Printf("warning: could not remove failed candidate worktree %s: %v", candidate, err)
+			}
 		}
 	}()
 	if err := runGit("-C", candidate, "restore", "--source="+previousRef, "--staged", "--worktree", "--", "lib", "all", "include", "include_cgo.go"); err != nil {
@@ -1628,6 +1625,9 @@ func materializeValidatedGoOnlyCandidate(directory, previousRef string, requeste
 		return "", nil, err
 	}
 	failed = false
+	if retained {
+		return candidate, func() {}, nil
+	}
 	return candidate, cleanup, nil
 }
 

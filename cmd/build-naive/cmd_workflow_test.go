@@ -106,8 +106,12 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 		"scripts/ci/fetch-producer-evidence.sh",
 		"if [ \"${{ inputs.seed_upgrade || 'false' }}\" = \"true\" ]; then",
 		"extra+=(--seed-upgrade)",
-		"extra+=(--go-only --validate-only --candidate-dir \"${RUNNER_TEMP}/e07-candidate\")",
-		"extra+=(--candidate-identity-output \"${RUNNER_TEMP}/e07-candidate-identity.json\")",
+		"candidate_dir=\"${RUNNER_TEMP}/e07-candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}\"",
+		"candidate_identity=\"${candidate_dir}-identity.json\"",
+		"extra+=(--go-only --validate-only --candidate-dir \"${candidate_dir}\")",
+		"extra+=(--candidate-identity-output \"${candidate_identity}\")",
+		"NATIVE_CANDIDATE_DIR: ${{ runner.temp }}/e07-candidate-${{ github.run_id }}-${{ github.run_attempt }}",
+		"NATIVE_CANDIDATE_IDENTITY_FILE: ${{ runner.temp }}/e07-candidate-${{ github.run_id }}-${{ github.run_attempt }}-identity.json",
 		"Upload the validated artifact manifest for cross-platform checks",
 		"Check candidate Go link/ABI for Android",
 		"Check candidate Go link/ABI for Windows purego",
@@ -127,7 +131,9 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 		"needs: [plan, publish]",
 		"inputs.go_only",
 		"needs.publish.result == 'success'",
-		"--go-only --validate-only --candidate-dir \"${RUNNER_TEMP}/e07-candidate\"",
+		"candidate_dir=\"${RUNNER_TEMP}/e07-candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}\"",
+		"--go-only --validate-only --candidate-dir \"${candidate_dir}\"",
+		"--candidate-identity-output \"${candidate_dir}-identity.json\"",
 		"--producer-evidence \"${RUNNER_TEMP}/e07-producer-evidence.json\"",
 		"NATIVE_IDENTITY_RUN_ID: ${{ inputs.reuse_run_id }}",
 		"check-native-link.sh darwin_arm64 darwin arm64 test",
@@ -136,6 +142,9 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 		"NATIVE_LINK_REPORT_DIR",
 		"Upload go-only Apple link reports",
 		"Fetch selected producer run and completed jobs (read-only API)",
+		"NATIVE_CANDIDATE_DIR: ${{ runner.temp }}/e07-candidate-${{ github.run_id }}-${{ github.run_attempt }}",
+		"NATIVE_CANDIDATE_IDENTITY_FILE: ${{ runner.temp }}/e07-candidate-${{ github.run_id }}-${{ github.run_attempt }}-identity.json",
+		"Remove this run's retained Apple candidate worktree",
 	} {
 		if !strings.Contains(apple, required) {
 			t.Errorf("Apple validate-only job is missing %q", required)
@@ -179,6 +188,61 @@ func TestPublishAndValidateOnlyBoundariesStayManual(t *testing.T) {
 		definition := commandPublish.Flags().Lookup(flag)
 		if definition == nil || definition.DefValue != "" && definition.DefValue != "false" {
 			t.Errorf("publish --%s must exist and default off; got %#v", flag, definition)
+		}
+	}
+}
+
+func TestWorkflowCandidateWorktreesUseUniquePathsAndTerminalCleanup(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", nativeIdentityWorkflow))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflow := string(raw)
+	for _, forbidden := range []string{
+		`--candidate-dir "${RUNNER_TEMP}/e07-candidate"`,
+		`path: ${{ runner.temp }}/e07-candidate-identity.json`,
+		"NATIVE_CANDIDATE_DIR: ${{ runner.temp }}/e07-candidate\n",
+		"NATIVE_CANDIDATE_IDENTITY_FILE: ${{ runner.temp }}/e07-candidate-identity.json",
+		"e07-preflight-identity/e07-candidate-identity.json",
+	} {
+		if strings.Contains(workflow, forbidden) {
+			t.Errorf("workflow still uses a run-independent retained candidate path %q", forbidden)
+		}
+	}
+	for _, line := range strings.Split(workflow, "\n") {
+		if strings.Contains(line, "--candidate-dir") && !strings.Contains(line, `--candidate-dir "${candidate_dir}"`) {
+			t.Errorf("candidate-dir is not the run/attempt-unique shell path: %s", line)
+		}
+	}
+	const uniqueDir = "${{ runner.temp }}/e07-candidate-${{ github.run_id }}-${{ github.run_attempt }}"
+	const uniqueIdentity = "${{ runner.temp }}/e07-candidate-${{ github.run_id }}-${{ github.run_attempt }}-identity.json"
+	if got := strings.Count(workflow, uniqueDir); got < 6 {
+		t.Errorf("run/attempt-unique candidate dir expression count = %d, want at least 6", got)
+	}
+	if got := strings.Count(workflow, uniqueIdentity); got < 5 {
+		t.Errorf("run/attempt-unique candidate identity expression count = %d, want at least 5", got)
+	}
+	for _, tc := range []struct {
+		job, cleanupName string
+	}{
+		{"publish", "Remove this run's retained Ubuntu candidate worktree"},
+		{"validate-go-only-apple", "Remove this run's retained Apple candidate worktree"},
+	} {
+		job := workflowJobText(t, workflow, tc.job)
+		for _, required := range []string{
+			"candidate_dir=\"${RUNNER_TEMP}/e07-candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}\"",
+			tc.cleanupName,
+			"if: always()",
+			"E07_CANDIDATE_DIR: " + uniqueDir,
+			`git worktree list --porcelain | grep -Fqx "worktree ${E07_CANDIDATE_DIR}"`,
+			`git worktree remove --force -- "${E07_CANDIDATE_DIR}"`,
+		} {
+			if !strings.Contains(job, required) {
+				t.Errorf("%s job missing retry-safe candidate wiring %q", tc.job, required)
+			}
+		}
+		if tc.job == "validate-go-only-apple" && !strings.Contains(job, "e07-preflight-identity/e07-candidate-${{ github.run_id }}-${{ github.run_attempt }}-identity.json") {
+			t.Error("Apple job preflight identity path does not match the run/attempt-unique artifact basename")
 		}
 	}
 }
