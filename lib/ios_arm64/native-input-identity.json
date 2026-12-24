@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "target": "ios_arm64",
+  "source_sha256": "62cd4a60b0f00edf610a6cfb9f30673a8d11f4be72776f31b16bcaddbae079bd",
+  "recipe_sha256": "77676cd2cb7fb6264caa3f0b865896c12edac1972af140470a8b106b9e5073f7",
+  "runtime_sha256": "ba164f4c6b1df7f7559a2b6458ca315adb97525982f9ae9282f6c120069dc3a6",
+  "toolchain_sha256": "a5c7f5a0ab8835301e621c9ce296325a1e05d167a88fb7853d401f071fa93c2f",
+  "toolchain": {
+    "schema_version": 1,
+    "output_directory": "out/cronet-iphoneos-arm64",
+    "goos": "darwin",
+    "goarch": "arm64",
+    "probes": [
+      {
+        "name": "chromium clang --version",
+        "status": "ok",
+        "sha256": "62d382c2f88db51f5b0719e4b794f5ee750c4076e9a309b6a495ca511f670b21",
+        "output": "clang version 24.0.0git (https://chromium.googlesource.com/a/external/github.com/llvm/llvm-project 9fca3cf47d011a0af295d4252d70f16f8693d6a2)\nTarget: arm64-apple-darwin27.0.0\nThread model: posix\nInstalledDir: /Users/jie/actions-runner-cronet/_work/cronet-go/cronet-go/naiveproxy/src/third_party/llvm-build/Release+Asserts/bin"
+      },
+      {
+        "name": "chromium gn --version",
+        "status": "ok",
+        "sha256": "4228fe63cf9f49131ec5fa02befebb115dfa62c51531a296a05ec7a9bf4d9440",
+        "output": "2540 (150a9d6ba0aa)"
+      }
+    ],
+    "runtime": {
+      "schema_version": 1,
+      "goos": "darwin",
+      "goarch": "arm64",
+      "environment": [
+        "RUNNER_OS=macOS",
+        "RUNNER_ARCH=ARM64",
+        "RUNNER_ENVIRONMENT=self-hosted"
+      ],
+      "probes": [
+        {
+          "name": "go version",
+          "status": "ok",
+          "sha256": "0e2c474d0b192a2d23e5d2c07500d205ee247958223d79876f38cce0d5384c44",
+          "output": "go version go1.27.5 darwin/arm64"
+        },
+        {
+          "name": "go env GOOS GOARCH GOHOSTOS GOHOSTARCH GOVERSION CGO_ENABLED CC CXX",
+          "status": "ok",
+          "sha256": "efec35dc220ca504604f3af9e7554a2a1f77c366d5c496c0f52d986294d0568d",
+          "output": "darwin\narm64\ndarwin\narm64\ngo1.27.5\n1\nclang\nclang++"
+        },
+        {
+          "name": "uname -srm",
+          "status": "ok",
+          "sha256": "a01123d15a55e65c7003115a1a86830d359693700386a7b79dc3024a04c6193f",
+          "output": "Darwin 27.0.0 arm64"
+        },
+        {
+          "name": "ninja --version",
+          "status": "ok",
+          "sha256": "87729f1910e8eb02719463db46083e0f1a4c3cbade23b357806338b25df16a6a",
+          "output": "1.13.2"
+        },
+        {
+          "name": "ccache --version",
+          "status": "ok",
+          "sha256": "9bac2e957bd481d4e43fae78e605ec893d167a7647448cce960473681c75346a",
+          "output": "ccache version 4.14.4\nFeatures: crsh-storage file-storage http-storage redis+unix-storage redis-storage remote-storage\n\nCopyright (C) 2002-2007 Andrew Tridgell\nCopyright (C) 2009-2026 Joel Rosdahl and other contributors\n\nSee \u003chttps://ccache.dev/credits.html\u003e for a complete list of contributors.\n\nThis program is free software; you can redistribute it and/or modify it under\nthe terms of the GNU General Public License as published by the Free Software\nFoundation; either version 3 of the License, or (at your option) any later\nversion."
+        },
+        {
+          "name": "clang --version",
+          "status": "ok",
+          "sha256": "b3ffab22ffd3642a0e90e918c8f7352909e3645f7a7812535d1a634abbcc5228",
+          "output": "Apple clang version 21.0.0 (clang-2100.3.34.2)\nTarget: arm64-apple-darwin27.0.0\nThread model: posix\nInstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin"
+        },
+        {
+          "name": "sw_vers ",
+          "status": "ok",
+          "sha256": "c0399b609f1c9c3a8aae69f4952dfdb28267f7e22898815cf939af8d88d94441",
+          "output": "ProductName:\t\tmacOS\nProductVersion:\t\t27.0\nBuildVersion:\t\t26A428"
+        },
+        {
+          "name": "xcodebuild -version",
+          "status": "ok",
+          "sha256": "c1dd7c9300cb3c119535994845c8ed1fec3e340e4dfb4c0365ac32d4dcc45c56",
+          "output": "Xcode 27.0\nBuild version 27A266a"
+        },
+        {
+          "name": "xcrun --sdk macosx --show-sdk-version",
+          "status": "ok",
+          "sha256": "3d0c8283603d59c94f8a0dc23a50483c8dd132521e28c98fa688fd0c692a278e",
+          "output": "27.0"
+        },
+        {
+          "name": "xcrun --sdk iphoneos --show-sdk-version",
+          "status": "ok",
+          "sha256": "3d0c8283603d59c94f8a0dc23a50483c8dd132521e28c98fa688fd0c692a278e",
+          "output": "27.0"
+        }
+      ],
+      "sha256": "ba164f4c6b1df7f7559a2b6458ca315adb97525982f9ae9282f6c120069dc3a6"
+    },
+    "runtime_sha256": "ba164f4c6b1df7f7559a2b6458ca315adb97525982f9ae9282f6c120069dc3a6"
+  },
+  "producer_run_id": "51599105339",
+  "producer_run_attempt": 1,
+  "producer_commit": "f3c5f2cf4e657623f7b9a41212139a2119eeaf1c",
+  "producer_repository": "Piggy-Cat-bit-shadow/cronet-go",
+  "producer_workflow_ref": "Piggy-Cat-bit-shadow/cronet-go/.github/workflows/naive-build.yml@refs/heads/main",
+  "producer_workflow_path": ".github/workflows/naive-build.yml",
+  "producer_ref": "refs/heads/main",
+  "producer_event": "workflow_dispatch",
+  "producer_head_branch": "main",
+  "producer_job": "darwin",
+  "seed_upgrade": false,
+  "requested_macos_runner": "cronet-mac"
+}
