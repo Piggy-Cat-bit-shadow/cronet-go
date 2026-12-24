@@ -193,8 +193,8 @@ func TestNativeLinkScriptRequiresCandidateAndNeverRunsNativeTools(t *testing.T) 
 		"NATIVE_CANDIDATE_DIR",
 		"NATIVE_LINK_REPORT_DIR",
 		"NATIVE_CANDIDATE_IDENTITY_FILE",
-		"replace github.com/sagernet/cronet-go => ${candidate}",
-		"replace github.com/sagernet/cronet-go/lib/${target} => ${candidate}/lib/${target}",
+		`go mod edit "-replace=github.com/sagernet/cronet-go=${candidate}"`,
+		`go mod edit "-replace=github.com/sagernet/cronet-go/lib/${target}=${candidate}/lib/${target}"`,
 		"go test -mod=mod -tags with_purego -c",
 		"go test -mod=mod -c",
 		"go build -mod=mod -buildmode=c-archive",
@@ -207,7 +207,7 @@ func TestNativeLinkScriptRequiresCandidateAndNeverRunsNativeTools(t *testing.T) 
 		`"CgoLDFLAGS"`,
 		"xcrun --sdk iphoneos --show-sdk-path",
 		"xcrun --sdk iphoneos -f clang",
-		`export CC="${ios_clang}"`,
+		`export CC="'${ios_clang}'"`,
 		`export CGO_CFLAGS="${ios_cgo_flags}"`,
 		`export CGO_CPPFLAGS="${ios_cgo_flags}"`,
 		`export CGO_CXXFLAGS="${ios_cgo_flags}"`,
@@ -233,6 +233,8 @@ func TestNativeLinkScriptRequiresCandidateAndNeverRunsNativeTools(t *testing.T) 
 		}
 	}
 	archiveBuild := strings.Index(text, "go build -mod=mod -buildmode=c-archive")
+	firstReplace := strings.Index(text, `go mod edit "-replace=github.com/sagernet/cronet-go=${candidate}"`)
+	secondReplace := strings.Index(text, `go mod edit "-replace=github.com/sagernet/cronet-go/lib/${target}=${candidate}/lib/${target}"`)
 	sdkResolve := strings.Index(text, "xcrun --sdk iphoneos --show-sdk-path")
 	compilerResolve := strings.Index(text, "xcrun --sdk iphoneos -f clang")
 	cgoExports := strings.Index(text, `export CGO_CFLAGS="${ios_cgo_flags}"`)
@@ -241,6 +243,9 @@ func TestNativeLinkScriptRequiresCandidateAndNeverRunsNativeTools(t *testing.T) 
 	reportStatus := strings.Index(text, `"status": "linked"`)
 	if sdkResolve < 0 || compilerResolve < sdkResolve || cgoExports < compilerResolve || archiveBuild < cgoExports {
 		t.Error("iOS helper must resolve iphoneos SDK/clang and export the cgo target flags before building the c-archive")
+	}
+	if firstReplace < 0 || secondReplace < firstReplace || archiveBuild < secondReplace {
+		t.Error("link helper must add both replace directives via go mod edit argv before any go build/list")
 	}
 	if archiveBuild < 0 || finalLink <= archiveBuild {
 		t.Error("iOS helper must build the c-archive before invoking the final iphoneos consumer link")

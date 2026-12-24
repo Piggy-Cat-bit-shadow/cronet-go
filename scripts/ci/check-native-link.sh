@@ -35,9 +35,6 @@ require (
 	github.com/sagernet/cronet-go v0.0.0
 	github.com/sagernet/cronet-go/lib/${target} v0.0.0
 )
-
-replace github.com/sagernet/cronet-go => ${candidate}
-replace github.com/sagernet/cronet-go/lib/${target} => ${candidate}/lib/${target}
 EOF
 
 if [ "${mode}" = "ios-c-archive" ]; then
@@ -74,6 +71,10 @@ EOF
 fi
 
 cd "${work}"
+# Go module paths are written by go itself so local replacement directories
+# containing spaces are quoted correctly instead of producing invalid go.mod.
+go mod edit "-replace=github.com/sagernet/cronet-go=${candidate}"
+go mod edit "-replace=github.com/sagernet/cronet-go/lib/${target}=${candidate}/lib/${target}"
 export GOTOOLCHAIN=local
 export GOOS="${goos}"
 export GOARCH="${goarch}"
@@ -111,7 +112,13 @@ case "${mode}" in
     ios_min="-miphoneos-version-min=15.0"
     ios_cgo_flags="-target ${ios_target} ${ios_min} -isysroot \"${sdk_path}\""
     export SDKROOT="${sdk_path}"
-    export CC="${ios_clang}"
+    case "${ios_clang}" in
+      *"'"*) echo "FAIL: iphoneos clang path contains an unsupported single quote: ${ios_clang}" >&2; exit 1 ;;
+    esac
+    # Go parses CC again as a quoted argument list. Single-quote the complete
+    # executable path so an Xcode directory containing spaces (for example
+    # "Xcode 27.app") remains one argv element rather than being truncated.
+    export CC="'${ios_clang}'"
     export CGO_CFLAGS="${ios_cgo_flags}"
     export CGO_CPPFLAGS="${ios_cgo_flags}"
     export CGO_CXXFLAGS="${ios_cgo_flags}"

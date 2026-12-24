@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -603,6 +604,197 @@ func TestPublisherErrorReturnPathKeepsDeferredStagingCleanup(t *testing.T) {
 	}
 }
 
+func realGoBinary(t *testing.T) string {
+	t.Helper()
+	name := "go"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	if root := runtime.GOROOT(); root != "" {
+		candidate := filepath.Join(root, "bin", name)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	if candidate, err := exec.LookPath(name); err == nil {
+		return candidate
+	}
+	t.Skip("real Go toolchain executable is unavailable for regression test")
+	return ""
+}
+
+func environmentWithOverrides(overrides ...string) []string {
+	keys := make(map[string]bool, len(overrides))
+	for _, entry := range overrides {
+		if at := strings.IndexByte(entry, '='); at >= 0 {
+			key := entry[:at]
+			if runtime.GOOS == "windows" {
+				key = strings.ToUpper(key)
+			}
+			keys[key] = true
+		}
+	}
+	environment := make([]string, 0, len(overrides)+len(os.Environ()))
+	for _, entry := range os.Environ() {
+		key := entry
+		if at := strings.IndexByte(entry, '='); at >= 0 {
+			key = entry[:at]
+		}
+		if runtime.GOOS == "windows" {
+			key = strings.ToUpper(key)
+		}
+		if !keys[key] {
+			environment = append(environment, entry)
+		}
+	}
+	return append(environment, overrides...)
+}
+
+func TestRealGoModEditReplaceAndGoListSupportCandidatePathWithSpaces(t *testing.T) {
+	goBinary := realGoBinary(t)
+	work := t.TempDir()
+	candidate := filepath.Join(work, "candidate with spaces")
+	writeTestFile(t, filepath.Join(candidate, "go.mod"), "module github.com/sagernet/cronet-go\n\ngo 1.25.0\n")
+	writeTestFile(t, filepath.Join(candidate, "cronet.go"), "package cronet\n")
+	targetDirectory := filepath.Join(candidate, "lib", "ios_arm64")
+	writeTestFile(t, filepath.Join(targetDirectory, "go.mod"), "module github.com/sagernet/cronet-go/lib/ios_arm64\n\ngo 1.25.0\n")
+	writeTestFile(t, filepath.Join(targetDirectory, "ios.go"), "package ios_arm64\n")
+
+	const baseGoMod = `module e07-link-smoke
+
+go 1.25.0
+
+require (
+	github.com/sagernet/cronet-go v0.0.0
+	github.com/sagernet/cronet-go/lib/ios_arm64 v0.0.0
+)
+`
+	const smokeMain = `package main
+
+import (
+	_ "github.com/sagernet/cronet-go"
+	_ "github.com/sagernet/cronet-go/lib/ios_arm64"
+)
+
+func main() {}
+`
+	smoke := filepath.Join(work, "smoke module with spaces")
+	writeTestFile(t, filepath.Join(smoke, "go.mod"), baseGoMod)
+	writeTestFile(t, filepath.Join(smoke, "main.go"), smokeMain)
+	environment := environmentWithOverrides(
+		"GOWORK=off",
+		"GOTOOLCHAIN=local",
+		"GOPROXY=off",
+		"GOSUMDB=off",
+		"CGO_ENABLED=0",
+	)
+	runGo := func(directory string, args ...string) ([]byte, error) {
+		command := exec.Command(goBinary, args...)
+		command.Dir = directory
+		command.Env = environment
+		return command.CombinedOutput()
+	}
+	for _, replacement := range []string{
+		"github.com/sagernet/cronet-go=" + candidate,
+		"github.com/sagernet/cronet-go/lib/ios_arm64=" + targetDirectory,
+	} {
+		if output, err := runGo(smoke, "mod", "edit", "-replace="+replacement); err != nil {
+			t.Fatalf("real go mod edit rejected a spaced replacement path: %v\n%s", err, output)
+		}
+	}
+	goModRaw, err := os.ReadFile(filepath.Join(smoke, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(goModRaw), strconv.Quote(candidate)) {
+		t.Errorf("real go mod edit did not quote the spaced candidate path:\n%s", goModRaw)
+	}
+	output, err := runGo(smoke, "list", "-mod=mod", "-deps", "-json", ".")
+	if err != nil {
+		t.Fatalf("real go list rejected the module with spaced replace paths: %v\n%s", err, output)
+	}
+	for _, required := range []string{
+		`"ImportPath": "e07-link-smoke"`,
+		`"ImportPath": "github.com/sagernet/cronet-go"`,
+		`"ImportPath": "github.com/sagernet/cronet-go/lib/ios_arm64"`,
+	} {
+		if !strings.Contains(string(output), required) {
+			t.Errorf("real go list output missing %s:\n%s", required, output)
+		}
+	}
+
+	// Negative control: the old raw go.mod form is actually rejected by the
+	// same real Go tool when the candidate path contains spaces.
+	bad := filepath.Join(work, "legacy raw replace")
+	writeTestFile(t, filepath.Join(bad, "go.mod"), strings.Replace(baseGoMod, ")\n", ")\n\nreplace github.com/sagernet/cronet-go => "+candidate+"\n", 1))
+	writeTestFile(t, filepath.Join(bad, "main.go"), smokeMain)
+	output, err = runGo(bad, "list", "-mod=mod", "-deps", "-json", ".")
+	if err == nil || !strings.Contains(string(output), "usage: replace") {
+		t.Errorf("legacy unquoted replace should fail with real Go usage error, err=%v output:\n%s", err, output)
+	}
+}
+
+func TestQuotedCCWithSpacesPassesRealCgoBuild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("this Windows host has no GNU cgo-compatible C compiler; real quoted-CC build test runs on Unix CI")
+	}
+	goBinary := realGoBinary(t)
+	compiler := ""
+	for _, name := range []string{"gcc", "cc", "clang"} {
+		if found, err := exec.LookPath(name); err == nil {
+			compiler = found
+			break
+		}
+	}
+	if compiler == "" {
+		t.Skip("no host C compiler available for real cgo quoted-CC build")
+	}
+	work := t.TempDir()
+	compilerDirectory := filepath.Join(work, "Xcode 27.app", "Contents", "Developer", "usr", "bin")
+	if err := os.MkdirAll(compilerDirectory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spacedCompiler := filepath.Join(compilerDirectory, filepath.Base(compiler))
+	if err := os.Symlink(compiler, spacedCompiler); err != nil {
+		t.Skipf("cannot create a symlink to the host C compiler: %v", err)
+	}
+	module := filepath.Join(work, "cgo module with spaces")
+	writeTestFile(t, filepath.Join(module, "go.mod"), "module e07-cgo-quote-probe\n\ngo 1.25.0\n")
+	writeTestFile(t, filepath.Join(module, "main.go"), `package main
+
+/*
+int e07_link_probe(void) { return 42; }
+*/
+import "C"
+
+func main() {
+	_ = C.e07_link_probe()
+}
+`)
+	pathWithCompiler := filepath.Dir(compiler) + string(os.PathListSeparator) + os.Getenv("PATH")
+	baseEnvironment := []string{
+		"CGO_ENABLED=1",
+		"GOWORK=off",
+		"GOTOOLCHAIN=local",
+		"GOFLAGS=",
+		"PATH=" + pathWithCompiler,
+	}
+	build := func(outputName, cc string) ([]byte, error) {
+		command := exec.Command(goBinary, "build", "-o", outputName, ".")
+		command.Dir = module
+		command.Env = environmentWithOverrides(append(baseEnvironment, "CC="+cc)...)
+		return command.CombinedOutput()
+	}
+	quotedCC := "'" + spacedCompiler + "'"
+	if output, err := build("probe.exe", quotedCC); err != nil {
+		t.Fatalf("real cgo build with Go-quoted CC path containing spaces failed: %v\n%s", err, output)
+	}
+	output, err := build("probe-unquoted.exe", spacedCompiler)
+	if err == nil {
+		t.Fatalf("negative control: unquoted CC path containing spaces unexpectedly built:\n%s", output)
+	}
+}
+
 func TestIOSLinkScriptWritesSuccessReportOnlyAfterFinalLinkSucceeds(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell-tool simulation requires a Unix-like bash; the real iphoneos link must be run on macOS")
@@ -611,6 +803,7 @@ func TestIOSLinkScriptWritesSuccessReportOnlyAfterFinalLinkSucceeds(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("FAKE_REAL_GO", realGoBinary(t))
 	work := t.TempDir()
 	fakeBin := filepath.Join(work, "bin")
 	t.Setenv("FAKE_IOS_SDK_PATH", filepath.Join(work, "iPhoneOS.sdk"))
@@ -619,6 +812,9 @@ func TestIOSLinkScriptWritesSuccessReportOnlyAfterFinalLinkSucceeds(t *testing.T
 	}
 	const fakeGo = `#!/usr/bin/env bash
 set -euo pipefail
+if [ "${1:-}" = "mod" ] && [ "${2:-}" = "edit" ]; then
+  exec "$FAKE_REAL_GO" "$@"
+fi
 if [ "${1:-}" = "build" ]; then
   if [ -n "${FAKE_GO_BUILD_ENV_FILE:-}" ]; then
     printf 'GOOS=%s\nGOARCH=%s\nCC=%s\nCGO_CFLAGS=%s\nCGO_CPPFLAGS=%s\nCGO_CXXFLAGS=%s\nCGO_LDFLAGS=%s\nSDKROOT=%s\n' \
@@ -708,6 +904,7 @@ if [ -n "${FAKE_IOS_LINK_ARGS_FILE:-}" ]; then printf '%s\n' "$@" > "$FAKE_IOS_L
 		command := exec.Command("bash", scriptPath, "ios_arm64", "ios", "arm64", "ios-c-archive")
 		command.Env = append(os.Environ(),
 			"PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"GOTOOLCHAIN=local",
 			"NATIVE_CANDIDATE_DIR="+candidate,
 			"NATIVE_CANDIDATE_IDENTITY_FILE="+identity,
 			"NATIVE_LINK_REPORT_DIR="+reports,
@@ -747,7 +944,7 @@ if [ -n "${FAKE_IOS_LINK_ARGS_FILE:-}" ]; then printf '%s\n' "$@" > "$FAKE_IOS_L
 		for _, required := range []string{
 			"GOOS=ios\n",
 			"GOARCH=arm64\n",
-			"CC=" + iosClang + "\n",
+			"CC='" + iosClang + "'\n",
 			"CGO_CFLAGS=" + expectedTargetFlags + "\n",
 			"CGO_CPPFLAGS=" + expectedTargetFlags + "\n",
 			"CGO_CXXFLAGS=" + expectedTargetFlags + "\n",
