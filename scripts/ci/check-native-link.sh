@@ -89,11 +89,35 @@ case "${mode}" in
     fi
     ;;
   ios-c-archive)
-    CGO_ENABLED=1 go build -mod=mod -buildmode=c-archive -o "${work}/smoke.a" .
     if [ "${goos}" != "ios" ] || [ "${goarch}" != "arm64" ]; then
       echo "FAIL: ios-c-archive mode is defined only for ios/arm64, got ${goos}/${goarch}" >&2
       exit 2
     fi
+    # Resolve the real device SDK/toolchain before compiling any cgo object.
+    # CC and every cgo flag below then describe the same iphoneos arm64 device
+    # target and iOS 15.0 deployment version; GOOS/GOARCH alone are not enough
+    # to stop the default macOS toolchain from producing macOS objects.
+    sdk_path="$(xcrun --sdk iphoneos --show-sdk-path)"
+    test -d "${sdk_path}" || {
+      echo "FAIL: xcrun returned no iphoneos SDK path (${sdk_path})" >&2
+      exit 1
+    }
+    ios_clang="$(xcrun --sdk iphoneos -f clang)"
+    test -x "${ios_clang}" || {
+      echo "FAIL: xcrun returned no executable iphoneos clang (${ios_clang})" >&2
+      exit 1
+    }
+    ios_target="arm64-apple-ios15.0"
+    ios_min="-miphoneos-version-min=15.0"
+    ios_cgo_flags="-target ${ios_target} ${ios_min} -isysroot \"${sdk_path}\""
+    export SDKROOT="${sdk_path}"
+    export CC="${ios_clang}"
+    export CGO_CFLAGS="${ios_cgo_flags}"
+    export CGO_CPPFLAGS="${ios_cgo_flags}"
+    export CGO_CXXFLAGS="${ios_cgo_flags}"
+    export CGO_LDFLAGS="${ios_cgo_flags}"
+    echo "iOS cgo toolchain: CC=${CC}; CGO_CFLAGS=${CGO_CFLAGS}; CGO_LDFLAGS=${CGO_LDFLAGS}"
+    CGO_ENABLED=1 go build -mod=mod -buildmode=c-archive -o "${work}/smoke.a" .
     cat > "${work}/consumer.c" <<'EOF'
 #include "smoke.h"
 
@@ -115,7 +139,6 @@ EOF
     GOOS="${goos}" GOARCH="${goarch}" CGO_ENABLED=1 go list -mod=mod -deps -json . > "${work}/packages.json"
     python3 - "${work}/packages.json" "${work}/cgo-ldflags.nul" <<'PY'
 import json
-import shlex
 import sys
 
 raw = open(sys.argv[1], encoding="utf-8").read()
@@ -129,7 +152,11 @@ while offset < len(raw):
         break
     package, offset = decoder.raw_decode(raw, offset)
     for entry in package.get("CgoLDFLAGS") or []:
-        flags.extend(shlex.split(entry))
+        # go list already exposes CgoLDFLAGS as an argv array. Each element is
+        # one argument; splitting it again corrupts paths containing spaces.
+        if not isinstance(entry, str):
+            raise SystemExit("non-string CgoLDFLAGS entry: %r" % (entry,))
+        flags.append(entry)
 for flag in flags:
     if "\x00" in flag or "${" in flag:
         raise SystemExit("invalid/unexpanded cgo linker flag: %r" % flag)
@@ -146,15 +173,11 @@ PY
       echo "FAIL: no cgo linker flags were found for the final ios consumer link" >&2
       exit 1
     fi
-    sdk_path="$(xcrun --sdk iphoneos --show-sdk-path)"
-    test -d "${sdk_path}" || {
-      echo "FAIL: xcrun returned no iphoneos SDK path (${sdk_path})" >&2
-      exit 1
-    }
     # Undefined native references must fail the final executable link. The
-    # consumer calls the exported Go wrapper, which calls Cronet native C API.
-    xcrun --sdk iphoneos clang \
-      -target arm64-apple-ios15.0 -miphoneos-version-min=15.0 \
+    # consumer and the archive use the same iphoneos clang/target/SDK as the
+    # cgo compilation above, and call the exported wrapper that calls Cronet.
+    "${ios_clang}" \
+      -target "${ios_target}" "${ios_min}" \
       -isysroot "${sdk_path}" -I "${work}" \
       -o "${work}/smoke-consumer" \
       "${work}/consumer.c" "${work}/smoke.a" "${native_archive}" \

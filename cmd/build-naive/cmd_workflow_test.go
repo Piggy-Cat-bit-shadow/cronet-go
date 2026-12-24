@@ -206,8 +206,16 @@ func TestNativeLinkScriptRequiresCandidateAndNeverRunsNativeTools(t *testing.T) 
 		"go list -mod=mod -deps -json",
 		`"CgoLDFLAGS"`,
 		"xcrun --sdk iphoneos --show-sdk-path",
-		"xcrun --sdk iphoneos clang",
-		"-target arm64-apple-ios15.0",
+		"xcrun --sdk iphoneos -f clang",
+		`export CC="${ios_clang}"`,
+		`export CGO_CFLAGS="${ios_cgo_flags}"`,
+		`export CGO_CPPFLAGS="${ios_cgo_flags}"`,
+		`export CGO_CXXFLAGS="${ios_cgo_flags}"`,
+		`export CGO_LDFLAGS="${ios_cgo_flags}"`,
+		`ios_target="arm64-apple-ios15.0"`,
+		`ios_min="-miphoneos-version-min=15.0"`,
+		`ios_cgo_flags="-target ${ios_target} ${ios_min} -isysroot \"${sdk_path}\""`,
+		`"${ios_clang}"`,
 		"-Wl,-undefined,error",
 		`"${work}/smoke-consumer"`,
 		`"${native_archive}"`,
@@ -225,9 +233,15 @@ func TestNativeLinkScriptRequiresCandidateAndNeverRunsNativeTools(t *testing.T) 
 		}
 	}
 	archiveBuild := strings.Index(text, "go build -mod=mod -buildmode=c-archive")
-	finalLink := strings.Index(text, "xcrun --sdk iphoneos clang")
+	sdkResolve := strings.Index(text, "xcrun --sdk iphoneos --show-sdk-path")
+	compilerResolve := strings.Index(text, "xcrun --sdk iphoneos -f clang")
+	cgoExports := strings.Index(text, `export CGO_CFLAGS="${ios_cgo_flags}"`)
+	finalLink := strings.Index(text, `"${ios_clang}" \`)
 	reportWrite := strings.Index(text, `mkdir -p "${report_dir}"`)
 	reportStatus := strings.Index(text, `"status": "linked"`)
+	if sdkResolve < 0 || compilerResolve < sdkResolve || cgoExports < compilerResolve || archiveBuild < cgoExports {
+		t.Error("iOS helper must resolve iphoneos SDK/clang and export the cgo target flags before building the c-archive")
+	}
 	if archiveBuild < 0 || finalLink <= archiveBuild {
 		t.Error("iOS helper must build the c-archive before invoking the final iphoneos consumer link")
 	}
@@ -235,7 +249,7 @@ func TestNativeLinkScriptRequiresCandidateAndNeverRunsNativeTools(t *testing.T) 
 		t.Error("iOS success report must be written only after the final iphoneos consumer link succeeds")
 	}
 	for _, line := range strings.Split(text, "\n") {
-		if strings.Contains(line, "xcrun --sdk iphoneos clang") && strings.Contains(line, "||") {
+		if strings.Contains(line, `"${ios_clang}" \`) && strings.Contains(line, "||") {
 			t.Errorf("final ios link failure must not be ignored: %s", line)
 		}
 	}

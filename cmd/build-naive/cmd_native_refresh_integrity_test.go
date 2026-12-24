@@ -620,6 +620,10 @@ func TestIOSLinkScriptWritesSuccessReportOnlyAfterFinalLinkSucceeds(t *testing.T
 	const fakeGo = `#!/usr/bin/env bash
 set -euo pipefail
 if [ "${1:-}" = "build" ]; then
+  if [ -n "${FAKE_GO_BUILD_ENV_FILE:-}" ]; then
+    printf 'GOOS=%s\nGOARCH=%s\nCC=%s\nCGO_CFLAGS=%s\nCGO_CPPFLAGS=%s\nCGO_CXXFLAGS=%s\nCGO_LDFLAGS=%s\nSDKROOT=%s\n' \
+      "${GOOS:-}" "${GOARCH:-}" "${CC:-}" "${CGO_CFLAGS:-}" "${CGO_CPPFLAGS:-}" "${CGO_CXXFLAGS:-}" "${CGO_LDFLAGS:-}" "${SDKROOT:-}" > "$FAKE_GO_BUILD_ENV_FILE"
+  fi
   out=""
   shift
   while [ "$#" -gt 0 ]; do
@@ -632,7 +636,7 @@ if [ "${1:-}" = "build" ]; then
   exit 0
 fi
 if [ "${1:-}" = "list" ]; then
-  printf '%s\n' '{"ImportPath":"fake/ios","CgoLDFLAGS":["-framework Foundation","-lresolv","-framework CoreFoundation"]}'
+  printf '{"ImportPath":"fake/ios","CgoLDFLAGS":["-framework","Foundation","-lresolv","%s","%s"]}\n' "$FAKE_CGO_SPACED_FLAG" "$FAKE_CGO_NATIVE_ARCHIVE"
   exit 0
 fi
 echo "fake-go: unexpected arguments: $*" >&2
@@ -644,14 +648,21 @@ if [ "${1:-}" = "--sdk" ] && [ "${2:-}" = "iphoneos" ] && [ "${3:-}" = "--show-s
   printf '%s\n' "$FAKE_IOS_SDK_PATH"
   exit 0
 fi
-if [ "${1:-}" = "--sdk" ] && [ "${2:-}" = "iphoneos" ] && [ "${3:-}" = "clang" ]; then
-  if [ -n "${FAKE_IOS_LINK_ARGS_FILE:-}" ]; then printf '%s\n' "$@" > "$FAKE_IOS_LINK_ARGS_FILE"; fi
+if [ "${1:-}" = "--sdk" ] && [ "${2:-}" = "iphoneos" ] && [ "${3:-}" = "-f" ] && [ "${4:-}" = "clang" ]; then
+  printf '%s\n' "$FAKE_IOS_CLANG"
+  exit 0
+fi
+echo "fake-xcrun: unexpected arguments: $*" >&2
+exit 2
+`
+	const fakeClang = `#!/usr/bin/env bash
+set -euo pipefail
+if [ -n "${FAKE_IOS_LINK_ARGS_FILE:-}" ]; then printf '%s\n' "$@" > "$FAKE_IOS_LINK_ARGS_FILE"; fi
   if [ "${FAKE_IOS_LINK_FAILURE:-}" = "undefined-symbol" ]; then
     echo "Undefined symbols for architecture arm64:" >&2
     echo '  "_Cronet_Engine_Create", referenced from e07CronetLinkProbe' >&2
     exit 1
   fi
-  shift 3
   out=""
   while [ "$#" -gt 0 ]; do
     if [ "$1" = "-o" ]; then shift; out="$1"; fi
@@ -661,11 +672,8 @@ if [ "${1:-}" = "--sdk" ] && [ "${2:-}" = "iphoneos" ] && [ "${3:-}" = "clang" ]
   printf 'fake linked iphoneos executable\n' > "$out"
   chmod +x "$out"
   exit 0
-fi
-echo "fake-xcrun: unexpected arguments: $*" >&2
-exit 2
 `
-	for name, contents := range map[string]string{"go": fakeGo, "xcrun": fakeXcrun} {
+	for name, contents := range map[string]string{"go": fakeGo, "xcrun": fakeXcrun, "iphoneos-clang": fakeClang} {
 		path := filepath.Join(fakeBin, name)
 		if err := os.MkdirAll(fakeBin, 0o755); err != nil {
 			t.Fatal(err)
@@ -674,7 +682,7 @@ exit 2
 			t.Fatal(err)
 		}
 	}
-	candidate := filepath.Join(work, "candidate")
+	candidate := filepath.Join(work, "candidate with spaces")
 	if err := os.MkdirAll(filepath.Join(candidate, "lib", "ios_arm64"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -686,6 +694,11 @@ exit 2
 	if err != nil {
 		t.Fatal(err)
 	}
+	iosClang := filepath.Join(fakeBin, "iphoneos-clang")
+	spacedCgoFlag := "-Wl,-rpath," + filepath.Join(work, "cgo path with spaces", "lib")
+	t.Setenv("FAKE_IOS_CLANG", iosClang)
+	t.Setenv("FAKE_CGO_SPACED_FLAG", spacedCgoFlag)
+	t.Setenv("FAKE_CGO_NATIVE_ARCHIVE", resolvedNativeArchive)
 	identity := filepath.Join(work, "candidate-identity.json")
 	candidateSHA := strings.Repeat("c", 64)
 	if err := os.WriteFile(identity, []byte(`{"candidate_sha256":"`+candidateSHA+`"}`+"\n"), 0o644); err != nil {
@@ -705,9 +718,11 @@ exit 2
 	t.Run("undefined native symbol fails and leaves no success report", func(t *testing.T) {
 		reports := filepath.Join(work, "reports-failed")
 		argsFile := filepath.Join(work, "link-args-failed.txt")
+		buildEnvFile := filepath.Join(work, "go-build-env-failed.txt")
 		output, err := run(reports,
 			"FAKE_IOS_LINK_FAILURE=undefined-symbol",
 			"FAKE_IOS_LINK_ARGS_FILE="+argsFile,
+			"FAKE_GO_BUILD_ENV_FILE="+buildEnvFile,
 		)
 		if err == nil {
 			t.Fatalf("missing native symbol was accepted:\n%s", output)
@@ -723,13 +738,34 @@ exit 2
 			t.Fatal(err)
 		}
 		argsText := string(args)
+		sdkPath := os.Getenv("FAKE_IOS_SDK_PATH")
+		expectedTargetFlags := `-target arm64-apple-ios15.0 -miphoneos-version-min=15.0 -isysroot "` + sdkPath + `"`
+		buildEnv, err := os.ReadFile(buildEnvFile)
+		if err != nil {
+			t.Fatalf("go build environment was not passed to the archive build: %v", err)
+		}
+		for _, required := range []string{
+			"GOOS=ios\n",
+			"GOARCH=arm64\n",
+			"CC=" + iosClang + "\n",
+			"CGO_CFLAGS=" + expectedTargetFlags + "\n",
+			"CGO_CPPFLAGS=" + expectedTargetFlags + "\n",
+			"CGO_CXXFLAGS=" + expectedTargetFlags + "\n",
+			"CGO_LDFLAGS=" + expectedTargetFlags + "\n",
+			"SDKROOT=" + sdkPath + "\n",
+		} {
+			if !strings.Contains(string(buildEnv), required) {
+				t.Errorf("go build did not receive iPhoneOS target environment %q:\n%s", required, buildEnv)
+			}
+		}
 		for _, required := range []string{
 			"-target\narm64-apple-ios15.0\n",
 			"-miphoneos-version-min=15.0\n",
 			"-Wl,-undefined,error\n",
-			"-isysroot\n",
+			"-isysroot\n" + sdkPath + "\n",
 			"-framework\nFoundation\n",
 			"-lresolv\n",
+			spacedCgoFlag + "\n",
 			resolvedNativeArchive + "\n",
 		} {
 			if !strings.Contains(argsText, required) {
