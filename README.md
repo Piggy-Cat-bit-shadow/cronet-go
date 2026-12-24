@@ -86,6 +86,7 @@ JiejieBox 的 `RELEASE-WINDOWS.md` §1 受控流程（`cronet_native.policy = co
 - 五个受控 artifact 的 native payload 必须与上一 `go` 树的对应字节完全相同；发布前按 manifest 的 SHA-256/大小逐个核对，manifest 仍由当前 `main` 的已下载 artifact 验证；
 - `go` 树的 `lib`、`include`、`include_cgo.go`、`all` 全部沿用上一发布树；不覆盖重新打包产生的 metadata，不修改任何 lib 模块的 `go.mod` 或其已有版本；
 - 只生成新的 root module（及引用新 root、沿用旧 lib 版本的 `all` 模块）版本。任何 native 输入或 payload 变化、任何 lib/include 变更都会拒绝该模式，应走普通发布/重建。
+- go-only 的新 commit 以 `main` 为 parent，不继承旧 `go` tip，而新生成的 `all/go.mod` 仍会引用上一代 lib 的 pseudo-version commit（以及本次 first commit）；因此 go-only 和普通发布一样必须保留上一 published tip 的可达性。发布器统一解析 `archive/<branch>-previous-<expectedPreviousTip[:12]>`：不存在时把该 tag 与 `go` 更新放进同一次 `--atomic` lease push；已存在且指向同一 old tip 时只复用（不再创建）；指向其他 commit 则在 staging 前 fail closed。这样即使最终 writer 随后删除 staging ref，旧 tip 及其内的第一笔 pseudo-version commit 仍可从 remote tag 到达，不会因新历史/清理而丢失。
 - `publish=true,go_only=true` 也先运行同一候选的五个真实 Go link/ABI 检查（Android arm64/amd64、Windows purego、Darwin arm64、iOS arm64），每个目标成功后才生成 `candidate_sha256` 回执；该候选摘要绑定完整当前源码提交、source/recipe digest 及上一 `go` 保留的整个 `lib/include/include_cgo.go/all` 树（headers、生成 binding、模块元数据），不再只取二进制哈希。只有独立的最终 writer job 校对五份回执与同一候选完全一致后才允许更新 `go`。缺少任一目标/任一失败/旧候选回执均在写入任何 ref 前拒绝。
 
 非发布验证用显式 `validate_only=true`：必须同时有 `go_only=true`、`publish=false`、`profile=jiejiebox` 和

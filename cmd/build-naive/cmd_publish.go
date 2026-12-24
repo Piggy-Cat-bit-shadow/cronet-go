@@ -432,24 +432,15 @@ func publish() error {
 		return fmt.Errorf("refusing publish: %v", err)
 	}
 
-	// The archive tag is part of the same atomic final push as the go branch.
-	// It is therefore created only after every validation above has passed and
-	// never survives a failed lease or final push.
-	archiveTag := ""
-	if !publishGoOnly && expectedPreviousTip != "" {
-		tag := archivePreviousTagName(publishBranch, expectedPreviousTip)
-		existing, err := remoteTagTip(projectRoot, tag)
-		if err != nil {
-			return fmt.Errorf("read previous archive tag %s: %w", tag, err)
-		}
-		switch existing {
-		case "":
-			archiveTag = tag
-		case expectedPreviousTip:
-			log.Printf("already archived %s at %s", expectedPreviousTip, tag)
-		default:
-			return fmt.Errorf("archive tag %s already points to %s, not previous published tip %s", tag, existing, expectedPreviousTip)
-		}
+	// Every publication, including go-only, keeps the previous published tip
+	// reachable. A new go-only history starts from main rather than from the old
+	// go tip, while its generated all module can still reference the first
+	// pseudo-version commits behind that old tip. The archive tag is part of the
+	// same atomic final push, so reachability is never lost before the tag exists
+	// and neither ref survives a failed lease or final push.
+	archiveTag, err := resolveArchivePreviousTag(projectRoot, publishBranch, expectedPreviousTip)
+	if err != nil {
+		return err
 	}
 
 	// Nothing has been written to the consuming branch. Stage the first commit
@@ -1023,6 +1014,32 @@ func remoteTagTip(directory, tag string) (string, error) {
 
 func archivePreviousTagName(branch, commit string) string {
 	return fmt.Sprintf("archive/%s-previous-%s", branch, commit[:12])
+}
+
+// resolveArchivePreviousTag returns the archive tag to create in the final
+// atomic push for expectedPreviousTip. It is used for native and go-only
+// publications alike: go-only commits are rooted at main rather than the old
+// go tip, so without a ref/tag preserving that tip, pseudo-version commits
+// referenced by the new generated all/go.mod could become unreachable.
+// An already-correct archive needs no new ref; a conflicting one fails closed.
+func resolveArchivePreviousTag(projectRoot, publishBranch, expectedPreviousTip string) (string, error) {
+	if expectedPreviousTip == "" {
+		return "", nil
+	}
+	tag := archivePreviousTagName(publishBranch, expectedPreviousTip)
+	existing, err := remoteTagTip(projectRoot, tag)
+	if err != nil {
+		return "", fmt.Errorf("read previous archive tag %s: %w", tag, err)
+	}
+	switch existing {
+	case "":
+		return tag, nil
+	case expectedPreviousTip:
+		log.Printf("already archived %s at %s", expectedPreviousTip, tag)
+		return "", nil
+	default:
+		return "", fmt.Errorf("archive tag %s already points to %s, not previous published tip %s", tag, existing, expectedPreviousTip)
+	}
 }
 
 func validatePreviousPublishedTip(previousRef, previousCommit, publishBranch, expectedPreviousTip string) error {
