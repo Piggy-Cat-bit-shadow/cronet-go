@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "target": "windows_amd64",
+  "source_sha256": "62cd4a60b0f00edf610a6cfb9f30673a8d11f4be72776f31b16bcaddbae079bd",
+  "recipe_sha256": "77676cd2cb7fb6264caa3f0b865896c12edac1972af140470a8b106b9e5073f7",
+  "runtime_sha256": "aac8d270c08db19e45ca4a07f9525194c5e18c5f660da1afaba980504c7fc290",
+  "toolchain_sha256": "631eb71c5689f537ba40faa72d6685acc5d5caa55cf43a1cc33754af0ba883ad",
+  "toolchain": {
+    "schema_version": 1,
+    "output_directory": "out/cronet-win-x64",
+    "goos": "windows",
+    "goarch": "amd64",
+    "probes": [
+      {
+        "name": "chromium clang --version",
+        "status": "ok",
+        "sha256": "029a868928334f301aa5283a40b3a237ff754feada025dc1035aaed14d6b1eaa",
+        "output": "clang version 24.0.0git (https://chromium.googlesource.com/a/external/github.com/llvm/llvm-project 9fca3cf47d011a0af295d4252d70f16f8693d6a2)\nTarget: x86_64-pc-windows-msvc\nThread model: posix\nInstalledDir: D:\\a\\cronet-go\\cronet-go\\naiveproxy\\src\\third_party\\llvm-build\\Release+Asserts\\bin\nBuild config: +alloc:rpmalloc"
+      },
+      {
+        "name": "chromium gn --version",
+        "status": "ok",
+        "sha256": "4228fe63cf9f49131ec5fa02befebb115dfa62c51531a296a05ec7a9bf4d9440",
+        "output": "2540 (150a9d6ba0aa)"
+      }
+    ],
+    "runtime": {
+      "schema_version": 1,
+      "goos": "windows",
+      "goarch": "amd64",
+      "environment": [
+        "RUNNER_OS=Windows",
+        "RUNNER_ARCH=X64",
+        "RUNNER_ENVIRONMENT=github-hosted",
+        "ImageOS=win22",
+        "ImageVersion=20261213.394.1"
+      ],
+      "probes": [
+        {
+          "name": "go version",
+          "status": "ok",
+          "sha256": "86db4412187655be1b3452fe9a6dc71e87a459190d7d16713b879a95337c6982",
+          "output": "go version go1.27.5 windows/amd64"
+        },
+        {
+          "name": "go env GOOS GOARCH GOHOSTOS GOHOSTARCH GOVERSION CGO_ENABLED CC CXX",
+          "status": "ok",
+          "sha256": "33595b837279f793012bb9c45b6c7da86c0ceee8c8e14a718220c699c8aa0456",
+          "output": "windows\namd64\nwindows\namd64\ngo1.27.5\n1\ngcc\ng++"
+        },
+        {
+          "name": "cmd /c ver",
+          "status": "ok",
+          "sha256": "eb09623da603601d69d7b9f6d05803ec2bd46f3a56c147cd6d2dec18219475a7",
+          "output": "\nMicrosoft Windows [Version 10.0.20348.6019]"
+        },
+        {
+          "name": "ninja --version",
+          "status": "ok",
+          "sha256": "87729f1910e8eb02719463db46083e0f1a4c3cbade23b357806338b25df16a6a",
+          "output": "1.13.2"
+        },
+        {
+          "name": "sccache --version",
+          "status": "ok",
+          "sha256": "13a4d197405cdbb0f57080b7a856464b515fdd207ecf56f3d98ad1db71b0bcb6",
+          "output": "sccache 0.21.0"
+        }
+      ],
+      "sha256": "aac8d270c08db19e45ca4a07f9525194c5e18c5f660da1afaba980504c7fc290"
+    },
+    "runtime_sha256": "aac8d270c08db19e45ca4a07f9525194c5e18c5f660da1afaba980504c7fc290"
+  },
+  "producer_run_id": "51599105339",
+  "producer_run_attempt": 1,
+  "producer_commit": "f3c5f2cf4e657623f7b9a41212139a2119eeaf1c",
+  "producer_repository": "Piggy-Cat-bit-shadow/cronet-go",
+  "producer_workflow_ref": "Piggy-Cat-bit-shadow/cronet-go/.github/workflows/naive-build.yml@refs/heads/main",
+  "producer_workflow_path": ".github/workflows/naive-build.yml",
+  "producer_ref": "refs/heads/main",
+  "producer_event": "workflow_dispatch",
+  "producer_head_branch": "main",
+  "producer_job": "windows",
+  "seed_upgrade": false
+}

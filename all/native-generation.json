@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "mode": "declared-native-change-set",
+  "source_commit": "f3c5f2cf4e657623f7b9a41212139a2119eeaf1c",
+  "previous_go_commit": "86ab484d435f7a86a836c6e26d6444a2558eb643",
+  "producer_run_id": "51599105339",
+  "producer_run_attempt": 1,
+  "declared_native_change_targets": [
+    "darwin_arm64",
+    "ios_arm64"
+  ],
+  "byte_identical_native_targets": [
+    "android_amd64",
+    "android_arm64",
+    "windows_amd64"
+  ],
+  "native_payloads": [
+    {
+      "target": "android_amd64",
+      "path": "lib/android_amd64/libcronet.a",
+      "bytes": 67435706,
+      "sha256": "ae270793104e61e7ce919ad60fbfd032879ccfe593aada2242bef4b686c9d7d2",
+      "previous_bytes": 67435706,
+      "previous_sha256": "ae270793104e61e7ce919ad60fbfd032879ccfe593aada2242bef4b686c9d7d2",
+      "changed": false
+    },
+    {
+      "target": "android_arm64",
+      "path": "lib/android_arm64/libcronet.a",
+      "bytes": 71347984,
+      "sha256": "97005f729cfa464941a7bbf4e9241a50268e19a660136e9ce44084d1612ffbd2",
+      "previous_bytes": 71347984,
+      "previous_sha256": "97005f729cfa464941a7bbf4e9241a50268e19a660136e9ce44084d1612ffbd2",
+      "changed": false
+    },
+    {
+      "target": "darwin_arm64",
+      "path": "lib/darwin_arm64/libcronet.a",
+      "bytes": 48338424,
+      "sha256": "cd58a9dc00e02374f4b39b11f6ecf2f8ce67e9c74af03b2010ca8a998ce87d84",
+      "previous_bytes": 48338648,
+      "previous_sha256": "6ed872bff6df22b73a8157a08f882d6206aa1130e09de573d30f708f1b685468",
+      "changed": true
+    },
+    {
+      "target": "ios_arm64",
+      "path": "lib/ios_arm64/libcronet.a",
+      "bytes": 46512024,
+      "sha256": "86ce34055eadacfced6c41f4b15082063bdd037eac81708a5b42531c2c294841",
+      "previous_bytes": 46512272,
+      "previous_sha256": "38a4d2283c6289fee1ca54bb75ee1a4009ebf33f9589d12164e21719e924ac47",
+      "changed": true
+    },
+    {
+      "target": "windows_amd64",
+      "path": "lib/windows_amd64/libcronet.dll",
+      "bytes": 9974784,
+      "sha256": "df04d83034ef6f2f3e66091a3ea2f4bc97ce9c58f9cbcf65c039038caa231ba7",
+      "previous_bytes": 9974784,
+      "previous_sha256": "df04d83034ef6f2f3e66091a3ea2f4bc97ce9c58f9cbcf65c039038caa231ba7",
+      "changed": false
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "target": "android_amd64",
+  "source_sha256": "62cd4a60b0f00edf610a6cfb9f30673a8d11f4be72776f31b16bcaddbae079bd",
+  "recipe_sha256": "77676cd2cb7fb6264caa3f0b865896c12edac1972af140470a8b106b9e5073f7",
+  "runtime_sha256": "cf58b61df841472db28bb51a9fbcbe3477ef12bf00f60e9c368f95249401bea9",
+  "toolchain_sha256": "c72c75820294398b30c44b410db9a6ae2068235e556e5c5b18ac2afcaa990e3a",
+  "toolchain": {
+    "schema_version": 1,
+    "output_directory": "out/cronet-android-x64",
+    "goos": "linux",
+    "goarch": "amd64",
+    "probes": [
+      {
+        "name": "chromium clang --version",
+        "status": "ok",
+        "sha256": "bf39612c348b6a1287180ae1e63c22843c64bd0be51a7746d4073e82e1ddd058",
+        "output": "clang version 24.0.0git (https://chromium.googlesource.com/a/external/github.com/llvm/llvm-project 9fca3cf47d011a0af295d4252d70f16f8693d6a2)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/runner/work/cronet-go/cronet-go/naiveproxy/src/third_party/llvm-build/Release+Asserts/bin"
+      },
+      {
+        "name": "chromium gn --version",
+        "status": "ok",
+        "sha256": "4228fe63cf9f49131ec5fa02befebb115dfa62c51531a296a05ec7a9bf4d9440",
+        "output": "2540 (150a9d6ba0aa)"
+      }
+    ],
+    "runtime": {
+      "schema_version": 1,
+      "goos": "linux",
+      "goarch": "amd64",
+      "environment": [
+        "RUNNER_OS=Linux",
+        "RUNNER_ARCH=X64",
+        "RUNNER_ENVIRONMENT=github-hosted",
+        "ImageOS=ubuntu22",
+        "ImageVersion=20261213.390.1"
+      ],
+      "probes": [
+        {
+          "name": "go version",
+          "status": "ok",
+          "sha256": "fc8cfd7185992a8b6d61b3c82f14a091ea8c949aaa7a8513b2c9408b250d409d",
+          "output": "go version go1.27.5 linux/amd64"
+        },
+        {
+          "name": "go env GOOS GOARCH GOHOSTOS GOHOSTARCH GOVERSION CGO_ENABLED CC CXX",
+          "status": "ok",
+          "sha256": "3c5ad1ca3ce36661ea6d7a7043f6c62ea77a4590b56d83315b0f126c82432c20",
+          "output": "linux\namd64\nlinux\namd64\ngo1.27.5\n1\ngcc\ng++"
+        },
+        {
+          "name": "uname -srm",
+          "status": "ok",
+          "sha256": "e5c070d974f086691b2285913c4d603dafb21d7d8e2e9ff57b156f98f9699ad7",
+          "output": "Linux 6.8.0-1077-azure x86_64"
+        },
+        {
+          "name": "ninja --version",
+          "status": "ok",
+          "sha256": "87729f1910e8eb02719463db46083e0f1a4c3cbade23b357806338b25df16a6a",
+          "output": "1.13.2"
+        },
+        {
+          "name": "ccache --version",
+          "status": "ok",
+          "sha256": "9edcb457f0669b55b678eb707b75441f9317b87426b017e73077e158a555500d",
+          "output": "ccache version 4.5.1\nFeatures: file-storage http-storage redis-storage\n\nCopyright (C) 2002-2007 Andrew Tridgell\nCopyright (C) 2009-2021 Joel Rosdahl and other contributors\n\nSee \u003chttps://ccache.dev/credits.html\u003e for a complete list of contributors.\n\nThis program is free software; you can redistribute it and/or modify it under\nthe terms of the GNU General Public License as published by the Free Software\nFoundation; either version 3 of the License, or (at your option) any later\nversion."
+        },
+        {
+          "name": "clang --version",
+          "status": "ok",
+          "sha256": "af049adee1f8fe50a0db88e9ae3febeb72d47981271df1b2f822b3299cecde9b",
+          "output": "Ubuntu clang version 14.0.0-1ubuntu1.1\nTarget: x86_64-pc-linux-gnu\nThread model: posix\nInstalledDir: /usr/bin"
+        }
+      ],
+      "sha256": "cf58b61df841472db28bb51a9fbcbe3477ef12bf00f60e9c368f95249401bea9"
+    },
+    "runtime_sha256": "cf58b61df841472db28bb51a9fbcbe3477ef12bf00f60e9c368f95249401bea9"
+  },
+  "producer_run_id": "51599105339",
+  "producer_run_attempt": 1,
+  "producer_commit": "f3c5f2cf4e657623f7b9a41212139a2119eeaf1c",
+  "producer_repository": "Piggy-Cat-bit-shadow/cronet-go",
+  "producer_workflow_ref": "Piggy-Cat-bit-shadow/cronet-go/.github/workflows/naive-build.yml@refs/heads/main",
+  "producer_workflow_path": ".github/workflows/naive-build.yml",
+  "producer_ref": "refs/heads/main",
+  "producer_event": "workflow_dispatch",
+  "producer_head_branch": "main",
+  "producer_job": "android",
+  "seed_upgrade": false
+}
